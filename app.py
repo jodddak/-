@@ -19399,11 +19399,34 @@ def _gc_status_holder() -> dict:
 
 def _gc_status_fetch_now() -> tuple:
     fetch_creative_status.clear()
+    _fetch_meta_ad_status.clear()
     ss, se = fetch_creative_status()
     return ss, se, (datetime.utcnow() + timedelta(hours=9)).strftime("%m/%d %H:%M")
 
 
+def _gc_status_meta_overlay(data: tuple) -> tuple:
+    """보관해 둔 전체 상태 위에 방금(1분 캐시) 받은 메타 상태를 덮어쓴다."""
+    try:
+        ss, se, at = data
+        m_out, m_errs = _fetch_meta_ad_status()
+        if m_errs and not m_out:
+            return data
+        m_tabs = {_gc_channel(ch) for ch, _a in _meta_accounts()}
+        ss2 = {k: v for k, v in (ss or {}).items()
+               if not (isinstance(k, tuple) and len(k) == 2
+                       and (k[0] in m_tabs or (k[0] == "__ads__" and k[1] in m_tabs)))}
+        ss2.update(m_out)
+        se2 = [e for e in (se or []) if not str(e).startswith("메타(")] + list(m_errs)
+        return ss2, se2, at + " (메타 " + (datetime.utcnow() + timedelta(hours=9)).strftime("%H:%M") + ")"
+    except Exception:
+        return data
+
+
 def _gc_status_get(force: bool = False) -> tuple:
+    return _gc_status_meta_overlay(_gc_status_get_raw(force))
+
+
+def _gc_status_get_raw(force: bool = False) -> tuple:
     g = _gc_status_holder()
     _GC_STATUS_LOCK = g["lock"]
     if force or g["data"] is None:
@@ -19438,22 +19461,15 @@ def _gc_status_auto() -> tuple:
     return ss, se, (datetime.utcnow() + timedelta(hours=9)).strftime("%m/%d %H:%M")
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def fetch_creative_status() -> tuple:
-    """매체 API에서 소재의 **지금 ON/OFF**를 받는다. ({(매체탭, 소재키): [(묶음이름, 켜짐?)]}, 오류목록)
-
-    · 메타 — 광고(ad)의 effective_status. 같은 소재가 신규/리타겟팅 광고세트에 따로
-      올라가 있어서 광고세트 이름까지 들고 간다(줄의 타겟팅과 맞춰 보려고).
-    · 구글 P-MAX — 애셋그룹 상태 × 캠페인 상태(둘 다 켜져야 ON).
-    · 크리테오·GFA — 상태 API가 없어(GFA) 또는 광고 단위 상태가 없어(크리테오) 여기선
-      못 받는다. 화면에서 '최근 집행일'로 추정한다.
-    30분 캐시 — 표를 열 때마다 매체를 두드리지 않게.
-    """
+@st.cache_data(ttl=60, show_spinner=False)
+def _fetch_meta_ad_status() -> tuple:
+    """메타 광고(ad)별 지금 ON/OFF만 따로 받는다 — ({키: ...}, 오류목록).
+    메타는 금방 받아져서 다른 매체(크리테오 등 느린 것)와 달리 화면 열 때마다 1분 캐시로
+    바로 받는다. 예전엔 전체 상태를 5분 지나야 뒤에서 새로 받아, 광고 관리자에서 끈 소재가
+    대시보드엔 한동안 ON으로 남았다(2026-11-30 수트·의류관심타겟 ON 18개로 보임)."""
     import json as _json
     import requests
     out, errs = {}, []
-
-    # ── 메타 ──
     cfg = _secrets_section("meta_ads") or {}
     ver = str(cfg.get("api_version", "v21.0")).strip()
     for ch, acct in _meta_accounts():
@@ -19504,6 +19520,27 @@ def fetch_creative_status() -> tuple:
                 url, params = (nxt, None) if nxt else (None, None)
         except Exception as e:
             errs.append(f"메타({ch}): {str(e)[:120]}")
+    return out, errs
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_creative_status() -> tuple:
+    """매체 API에서 소재의 **지금 ON/OFF**를 받는다. ({(매체탭, 소재키): [(묶음이름, 켜짐?)]}, 오류목록)
+
+    · 메타 — 광고(ad)의 effective_status. 같은 소재가 신규/리타겟팅 광고세트에 따로
+      올라가 있어서 광고세트 이름까지 들고 간다(줄의 타겟팅과 맞춰 보려고).
+    · 구글 P-MAX — 애셋그룹 상태 × 캠페인 상태(둘 다 켜져야 ON).
+    · 크리테오·GFA — 상태 API가 없어(GFA) 또는 광고 단위 상태가 없어(크리테오) 여기선
+      못 받는다. 화면에서 '최근 집행일'로 추정한다.
+    30분 캐시 — 표를 열 때마다 매체를 두드리지 않게.
+    """
+    import json as _json
+    import requests
+    out, errs = {}, []
+
+    _m_out, _m_errs = _fetch_meta_ad_status()
+    out.update(_m_out)
+    errs.extend(_m_errs)
 
     # ── 구글 P-MAX ──
     g = _secrets_section("google_ads")
@@ -21298,7 +21335,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
     _status_map, _status_errs = st.session_state.get("gc_status_snapshot", ({}, []))
     if st.session_state.get("gc_status_snapshot_at"):
         st.caption("광고 ON/OFF 기준: 매체 API " + st.session_state["gc_status_snapshot_at"]
-                   + " 조회 (5분 지나면 뒤에서 새로 받아 다음 화면부터 반영 · 바로 보려면 위 버튼)"
+                   + " 조회 (메타는 1분마다 새로 받음 · 다른 매체는 5분 지나면 뒤에서 새로 받아 다음 화면부터 반영 · 바로 보려면 위 버튼)"
                    + (" · 일부 매체 조회 실패: " + "; ".join(map(str, _status_errs))[:200] if _status_errs else ""))
     else:
         st.caption("광고 상태를 매체에서 못 받아 최근 집행일로 추정합니다.")
