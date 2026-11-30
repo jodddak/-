@@ -20649,6 +20649,8 @@ def _gc_row_record(r, media, img_url=None, is_total=False) -> dict:
         "ROAS(%)": (round(roas, 1) if roas is not None else None), "판정": label, "사유": _why, "경과일": _age,
         "ON/OFF": (((media or {}).get("_onoff") or ("",))[0] if not is_total else ""),
         "_status_campaign": _gc_status_campaign(r, media) if not is_total else "",
+        "_onoff_note": (str((((media or {}).get("_onoff") or ("", None, ""))+("", "", ""))[2] or "")
+                        if not is_total else ""),
         # 구매·매출이 어디서 온 값인지. 외부몰만 매체 기준이라 섞어 더하면 안 된다.
         "기준": "매체(GFA)" if _basis else "GA4",
     }
@@ -20912,6 +20914,7 @@ def _gc_inline_onoff_row(row_html, index, record):
     control = (f'<input type="checkbox" class="gc-chk" data-row="{index}" '
                f'aria-label="{html.escape(str(record.get("이름") or ""), quote=True)} 선택">'
                f'<select class="gc-inline-onoff" data-row="{index}" '
+               f'title="{html.escape(str(record.get("_onoff_note") or ""), quote=True)}" '
                f'aria-label="{html.escape(str(record.get("이름") or ""), quote=True)} ON/OFF" '
                f'style="font-size:11px;font-weight:800;border:1px solid #ddd;border-radius:8px;'
                f'padding:2px 5px;background:{"#E4F6DC" if status.startswith("ON") else "#EFEEE8"};margin-right:6px">'
