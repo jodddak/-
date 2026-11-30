@@ -19476,7 +19476,7 @@ def _fetch_meta_ad_status() -> tuple:
         tab = _gc_channel(ch)
         url = f"https://graph.facebook.com/{ver}/{acct}/ads"
         params = {
-            "fields": "name,effective_status,created_time,adset{name,end_time},campaign{name,stop_time}",
+            "fields": "name,status,effective_status,created_time,adset{name,end_time,status},campaign{name,stop_time,status}",
             "limit": 500,
             "access_token": cfg.get("access_token"),
             "effective_status": _json.dumps(
@@ -19498,6 +19498,15 @@ def _fetch_meta_ad_status() -> tuple:
                         continue
                     stt = str(ad.get("effective_status") or "")
                     on = stt in ("ACTIVE", "PENDING_REVIEW", "IN_PROCESS", "PREAPPROVED")
+                    # 광고세트를 고쳐 게시하면 그 세트의 광고가 **꺼진 것까지** 잠깐 IN_PROCESS(준비 중)로
+                    # 나와 전부 ON으로 보였다(2026-11-30 수트·아우터 연령 수정 직후). 광고·광고세트·캠페인
+                    # 각자의 켜기/끄기 스위치(status)가 모두 ACTIVE일 때만 ON으로 본다.
+                    if on:
+                        for _sw in (ad.get("status"), (ad.get("adset") or {}).get("status"),
+                                    (ad.get("campaign") or {}).get("status")):
+                            if _sw and str(_sw).upper() != "ACTIVE":
+                                on = False
+                                break
                     # 광고세트·캠페인 **종료일이 지난** 광고는 스위치가 켜져 있어도 안 나간다.
                     # 메타 API는 이때도 effective_status를 ACTIVE로 줘서, 10/22에 끝난 제로라운지
                     # 261013 광고세트 소재가 계속 ON으로 보였다(2026-10-28).
