@@ -20214,7 +20214,19 @@ def cr_onoff(tab: str, r, media, status_map: dict, last_map: dict, ch_max: dict,
         if any(_creative_image_key(str(a.get("name") or "")) in _nk and _ceq(a.get("campaign"), _camp)
                for a in _ads_all):
             return "OFF", False, "이 광고세트에 지금 없음(매체 API)"
-        return "미확인", None, "이 캠페인·광고세트 상태 연결 미확인"
+        # 캠페인 이름이 기기별로 갈라진 경우(STCO_모먼트_블랙프라이데이_전환 → …_전환_MO/_PC) — 앞부분이 같은
+        # 캠페인의 같은 광고세트에서 찾는다. 그래도 없으면 매체 광고 목록에 이 캠페인·광고세트의 소재가
+        # 없다는 뜻이라(목록은 삭제 전 광고 전부) OFF.
+        _cn = _gc_tgt_norm(_camp)
+        _pre = [a for a in _ads_all if _creative_image_key(str(a.get("name") or "")) in _nk
+                and _gc_tgt_norm(a.get("campaign")).startswith(_cn + "_")
+                and _gc_tgt_norm(a.get("adset")) in _row_ads]
+        if _pre:
+            _on_p = [a for a in _pre if a.get("on")]
+            if _on_p:
+                return "ON", True, "매체 API 상태 · " + str(_on_p[0].get("why") or "켜짐")
+            return "OFF", False, "매체 API 상태 · " + str(_pre[0].get("why") or "꺼짐")
+        return "OFF", False, "이 캠페인·광고세트에 지금 없음(매체 API)"
     if ent and _ads_all:
         # 광고세트 실적이 안 붙은 줄(GA 방문만 남은 옛 소재 등) — 이 캠페인(들)에 같은 소재 광고가
         # 하나라도 켜져 있으면 ON, 있는데 다 꺼졌거나 아예 없으면 OFF. 매체 광고 목록이 전부라서 추측이 아니다.
