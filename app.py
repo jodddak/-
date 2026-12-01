@@ -19400,26 +19400,39 @@ def _gc_status_holder() -> dict:
 def _gc_status_fetch_now() -> tuple:
     fetch_creative_status.clear()
     _fetch_meta_ad_status.clear()
+    _fetch_gfa_ad_status.clear()
     ss, se = fetch_creative_status()
     return ss, se, (datetime.utcnow() + timedelta(hours=9)).strftime("%m/%d %H:%M")
 
 
 def _gc_status_meta_overlay(data: tuple) -> tuple:
-    """보관해 둔 전체 상태 위에 방금(1분 캐시) 받은 메타 상태를 덮어쓴다."""
+    """보관해 둔 전체 상태 위에 방금 받은 메타(1분 캐시)·GFA(2분 캐시) 상태를 덮어쓴다.
+    담당자가 광고 관리자에서 끄고 켠 게 대시보드에 바로 보이게."""
     try:
         ss, se, at = data
-        m_out, m_errs = _fetch_meta_ad_status()
-        if m_errs and not m_out:
-            return data
-        m_tabs = {_gc_channel(ch) for ch, _a in _meta_accounts()}
-        ss2 = {k: v for k, v in (ss or {}).items()
-               if not (isinstance(k, tuple) and len(k) == 2
-                       and (k[0] in m_tabs or (k[0] == "__ads__" and k[1] in m_tabs)))}
-        ss2.update(m_out)
-        se2 = [e for e in (se or []) if not str(e).startswith("메타(")] + list(m_errs)
-        return ss2, se2, at + " (메타 " + (datetime.utcnow() + timedelta(hours=9)).strftime("%H:%M") + ")"
     except Exception:
         return data
+    ss2, se2, stamp = dict(ss or {}), list(se or []), []
+    for _nm, _fn, _tabs_fn, _pfx in (
+            ("메타", _fetch_meta_ad_status, lambda: {_gc_channel(ch) for ch, _a in _meta_accounts()}, "메타("),
+            ("GFA", _fetch_gfa_ad_status, lambda: set(GFA_STATUS_TABS), "GFA")):
+        try:
+            m_out, m_errs = _fn()
+            if m_errs and not m_out:
+                se2 = [e for e in se2 if not str(e).startswith(_pfx)] + list(m_errs)
+                continue
+            m_tabs = _tabs_fn()
+            ss2 = {k: v for k, v in ss2.items()
+                   if not (isinstance(k, tuple) and len(k) == 2
+                           and (k[0] in m_tabs or (k[0] in ("__ads__", "__gfa_probe__") and k[1] in m_tabs)))}
+            ss2.update(m_out)
+            se2 = [e for e in se2 if not str(e).startswith(_pfx)] + list(m_errs)
+            if m_out:
+                stamp.append(_nm)
+        except Exception as _e:
+            se2.append(f"{_pfx}{_nm} 상태 오류: {str(_e)[:100]}")
+    _now = (datetime.utcnow() + timedelta(hours=9)).strftime("%H:%M")
+    return ss2, se2, at + (f" ({'·'.join(stamp)} {_now})" if stamp else "")
 
 
 def _gc_status_get(force: bool = False) -> tuple:
@@ -19519,16 +19532,185 @@ def _fetch_meta_ad_status() -> tuple:
                                 on = False
                                 break
                     grp = str((ad.get("adset") or {}).get("name") or "")
+                    _cs = str((ad.get("campaign") or {}).get("status") or "").upper()
+                    _ss = str((ad.get("adset") or {}).get("status") or "").upper()
+                    _as = str(ad.get("status") or "").upper()
+                    _why = ("캠페인 OFF" if _cs and _cs != "ACTIVE" else "광고세트 OFF" if _ss and _ss != "ACTIVE"
+                            else "광고 OFF" if _as and _as != "ACTIVE"
+                            else ("캠페인·광고세트·광고 ON" if on else f"게재 안 됨({stt or '종료'})"))
                     out.setdefault((tab, nm), []).append((grp, on))
                     # 광고 목록 그대로(실적 0인 켜진 광고를 표에 넣을 때 쓴다)
                     out.setdefault(("__ads__", tab), []).append(dict(
-                        ch=ch, name=str(ad.get("name") or "").strip(), adset=grp, on=on,
+                        ch=ch, name=str(ad.get("name") or "").strip(), adset=grp, on=on, why=_why,
                         campaign=str((ad.get("campaign") or {}).get("name") or ""),
                         created_time=ad.get("created_time")))
                 nxt = (p.get("paging") or {}).get("next")
                 url, params = (nxt, None) if nxt else (None, None)
         except Exception as e:
             errs.append(f"메타({ch}): {str(e)[:120]}")
+    return out, errs
+
+
+GFA_STATUS_TABS = (GFA_PC_OWN, GFA_MO_OWN, GFA_PC_EXT, GFA_MO_EXT, "네이버 GFA (외부몰)")
+
+
+def _gfa_items(payload) -> list:
+    """GFA 목록 응답에서 항목 리스트를 꺼낸다(리스트 그대로이거나 content·data 등에 담겨 온다)."""
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for k in ("content", "data", "rows", "items", "list", "result", "results",
+                  "campaigns", "adSets", "creatives"):
+            v = payload.get(k)
+            if isinstance(v, list):
+                return v
+            if isinstance(v, dict):
+                inner = _gfa_items(v)
+                if inner:
+                    return inner
+    return []
+
+
+def _gfa_pick(d: dict, keys, default=None):
+    for k in keys:
+        if isinstance(d, dict) and d.get(k) not in (None, ""):
+            return d.get(k)
+    return default
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _fetch_gfa_ad_status() -> tuple:
+    """네이버 GFA 광고 API(캠페인·광고그룹·광고소재 목록)로 **지금 ON/OFF**를 받는다.
+
+    GFA는 성과 리포트에 상태 열이 없어서 예전엔 '최근 집행일'로 추정했다 — 그래서 오늘 끈
+    소재가 어제까지 돈을 썼으면 ON으로 보였다(2026-12-01 요청). 목록 API의 activated(켜짐/꺼짐)
+    필터로 켜진 캠페인·광고그룹·소재를 받아 **셋 다 켜져 있어야 ON**으로 본다.
+    ({키: ...}, 오류목록). 2분 캐시."""
+    import requests
+    out, errs = {}, []
+    cfg = _secrets_section("naver_gfa") or {}
+    if not cfg.get("ad_account_no"):
+        return out, errs
+    try:
+        token = _gfa_access_token(cfg)
+    except Exception as e:
+        return out, [f"GFA 상태: 토큰 오류 {str(e)[:100]}"]
+    acct = str(cfg["ad_account_no"]).strip()
+    ver = str(cfg.get("api_version", "1.0")).strip()
+    base = f"{GFA_API_BASE}/{ver}/adAccounts/{acct}"
+    mgr_raw = str(cfg.get("manager_account_no", "") or "").replace("/", ",").replace(" ", ",")
+    mgrs = [m.strip() for m in mgr_raw.split(",") if m.strip()] + [None]
+    probe = {}
+
+    def _get_all(path, params, hdr):
+        items, page, nxt = [], 0, None
+        for _ in range(50):
+            q = dict(params)
+            q.setdefault("size", 100)
+            q.setdefault("limit", 100)
+            q["page"] = page
+            if nxt:
+                q["next"] = nxt
+            r = requests.get(f"{base}/{path}", headers=hdr, params=q, timeout=60)
+            if r.status_code >= 400:
+                raise RuntimeError(f"{path} {r.status_code}: {r.text[:200]}")
+            pl = r.json()
+            got = _gfa_items(pl)
+            if path not in probe:
+                probe[path] = {"type": type(pl).__name__,
+                               "keys": list(pl.keys())[:15] if isinstance(pl, dict) else None,
+                               "first": got[0] if got else None, "n_first_page": len(got)}
+            new = [g for g in got if g not in items]
+            items.extend(new)
+            nxt = pl.get("next") if isinstance(pl, dict) else None
+            last = pl.get("last") if isinstance(pl, dict) else None
+            tot_pages = pl.get("totalPages") if isinstance(pl, dict) else None
+            if nxt:
+                continue
+            if not got or not new or last is True:
+                break
+            if tot_pages is not None and page + 1 >= int(tot_pages):
+                break
+            if isinstance(pl, list) or len(got) < 100:
+                break
+            page += 1
+        return items
+
+    hdr_ok, last_err = None, None
+    for mgr in mgrs:
+        hdr = {"Authorization": f"Bearer {token}"}
+        if mgr:
+            hdr["AccessManagerAccountNo"] = mgr
+        try:
+            camps = _get_all("campaigns", {}, hdr)
+            hdr_ok = hdr
+            break
+        except Exception as e:
+            last_err = e
+    if hdr_ok is None:
+        return out, [f"GFA 상태: {str(last_err)[:160]}"]
+    try:
+        camps_on = _get_all("campaigns", {"activated": "true"}, hdr_ok)
+        sets_all = _get_all("adSets", {}, hdr_ok)
+        sets_on = _get_all("adSets", {"activated": "true"}, hdr_ok)
+        cres_all = _get_all("creatives", {}, hdr_ok)
+        cres_on = _get_all("creatives", {"activated": "true"}, hdr_ok)
+    except Exception as e:
+        out[("__gfa_probe__", GFA_MO_OWN)] = [probe]
+        return out, [f"GFA 상태: {str(e)[:160]}"]
+
+    _ID = ("no", "id")
+    cid = lambda d: str(_gfa_pick(d, ("campaignNo", "campaignId") + _ID, ""))
+    sid = lambda d: str(_gfa_pick(d, ("adSetNo", "adSetId") + _ID, ""))
+    rid = lambda d: str(_gfa_pick(d, ("creativeNo", "creativeId") + _ID, ""))
+    nm_of = lambda d, ks: str(_gfa_pick(d, ks + ("name",), "") or "").strip()
+
+    def _flag(d, on_ids, my_id):
+        v = _gfa_pick(d, ("activated", "onOff", "enabled"))
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str) and v.upper() in ("ON", "OFF", "TRUE", "FALSE"):
+            return v.upper() in ("ON", "TRUE")
+        return my_id in on_ids
+    c_on_ids = {cid(c) for c in camps_on}
+    s_on_ids = {sid(x) for x in sets_on}
+    r_on_ids = {rid(x) for x in cres_on}
+    camp = {cid(c): (nm_of(c, ("campaignName",)), _flag(c, c_on_ids, cid(c))) for c in camps}
+    sets = {}
+    for x in sets_all:
+        _c = _gfa_pick(x, ("campaignNo", "campaignId"), "")
+        if not _c and isinstance(x.get("campaign"), dict):
+            _c = _gfa_pick(x["campaign"], ("campaignNo", "campaignId", "no", "id"), "")
+        sets[sid(x)] = (nm_of(x, ("adSetName",)), _flag(x, s_on_ids, sid(x)), str(_c or ""))
+    n_ok = 0
+    for x in cres_all:
+        _an = nm_of(x, ("creativeName",))
+        nm = _creative_image_key(_an)
+        if not nm:
+            continue
+        _s = _gfa_pick(x, ("adSetNo", "adSetId"), "")
+        if not _s and isinstance(x.get("adSet"), dict):
+            _s = _gfa_pick(x["adSet"], ("adSetNo", "adSetId", "no", "id"), "")
+        _s = str(_s or "")
+        sname, s_on, _c = sets.get(_s, ("", None, ""))
+        _c = str(_gfa_pick(x, ("campaignNo", "campaignId"), "") or _c)
+        cname, c_on = camp.get(_c, ("", None))
+        r_on = _flag(x, r_on_ids, rid(x))
+        on = bool(r_on) and s_on is not False and c_on is not False
+        why = ("캠페인 OFF" if c_on is False else "광고그룹 OFF" if s_on is False
+               else "소재 OFF" if not r_on else "캠페인·그룹·소재 ON")
+        tab = gfa_tab_or_mo(f"{cname} {'외부몰' if '외부몰' in cname or '스마트스토어' in cname else '자사몰'}")
+        out.setdefault((tab, nm), []).append((sname, on))
+        out.setdefault(("__ads__", tab), []).append(dict(
+            ch=tab, name=_an, adset=sname, on=on, campaign=cname, why=why,
+            created_time=_gfa_pick(x, ("regDate", "createdDate", "createDate", "createdAt"))))
+        n_ok += 1
+    probe["_counts"] = {"campaigns": len(camps), "campaigns_on": len(camps_on), "adSets": len(sets_all),
+                        "adSets_on": len(sets_on), "creatives": len(cres_all), "creatives_on": len(cres_on),
+                        "matched": n_ok}
+    out[("__gfa_probe__", GFA_MO_OWN)] = [probe]
+    if cres_all and not n_ok:
+        errs.append("GFA 상태: 소재 이름을 못 읽었습니다(응답 형식 확인 필요)")
     return out, errs
 
 
@@ -19550,6 +19732,12 @@ def fetch_creative_status() -> tuple:
     _m_out, _m_errs = _fetch_meta_ad_status()
     out.update(_m_out)
     errs.extend(_m_errs)
+    try:
+        _g_out, _g_errs = _fetch_gfa_ad_status()
+        out.update(_g_out)
+        errs.extend(_g_errs)
+    except Exception as _ge:
+        errs.append(f"GFA 상태: {str(_ge)[:120]}")
 
     # ── 구글 P-MAX ──
     g = _secrets_section("google_ads")
@@ -19770,9 +19958,11 @@ def fetch_creative_status() -> tuple:
                         if not nm or str(cr.get("config") or "").upper() == "DEL":
                             continue
                         on = _k_on(cp) and _k_on(ag) and _k_on(cr)
+                        _why = ("캠페인 OFF" if not _k_on(cp) else "광고그룹 OFF" if not _k_on(ag)
+                                else "소재 OFF" if not _k_on(cr) else "캠페인·그룹·소재 ON")
                         out.setdefault((tab, nm), []).append((gname, on))
                         out.setdefault(("__ads__", tab), []).append(dict(
-                            ch=KAKAO_MOMENT_CHANNEL, name=_an, adset=gname, on=on, campaign=cname,
+                            ch=KAKAO_MOMENT_CHANNEL, name=_an, adset=gname, on=on, campaign=cname, why=_why,
                             created_time=cr.get("createdDate") or cr.get("createdAt")
                             or cr.get("created_time")))
         except Exception as e:
@@ -19902,8 +20092,10 @@ def cr_onoff(tab: str, r, media, status_map: dict, last_map: dict, ch_max: dict,
                  and _ceq(a.get("campaign"), _camp)
                  and _gc_tgt_norm(a.get("adset")) in _row_ads]
         if _hits:
-            return (("ON", True, "매체 API 상태") if any(a.get("on") for a in _hits)
-                    else ("OFF", False, "매체 API 상태"))
+            _on_h = [a for a in _hits if a.get("on")]
+            if _on_h:
+                return "ON", True, "매체 API 상태 · " + str(_on_h[0].get("why") or "켜짐")
+            return "OFF", False, "매체 API 상태 · " + str(_hits[0].get("why") or "꺼짐")
         if any(_creative_image_key(str(a.get("name") or "")) in _nk and _ceq(a.get("campaign"), _camp)
                for a in _ads_all):
             return "OFF", False, "이 광고세트에 지금 없음(매체 API)"
@@ -21351,6 +21543,13 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                    + (" · 일부 매체 조회 실패: " + "; ".join(map(str, _status_errs))[:200] if _status_errs else ""))
     else:
         st.caption("광고 상태를 매체에서 못 받아 최근 집행일로 추정합니다.")
+    _gp = (_status_map or {}).get(("__gfa_probe__", GFA_MO_OWN))
+    if _gp:
+        with st.expander("🔎 GFA 상태 API 진단 (캠페인·광고그룹·소재 ON/OFF)", expanded=False):
+            try:
+                st.code(json.dumps(_gp[0], ensure_ascii=False, default=str, indent=1)[:6000])
+            except Exception:
+                st.write(_gp[0])
 
     with st.expander("🖼️ 소재 이미지 갱신"):
         st.caption("이미지 수집·변환·저장은 성과 데이터 조회와 별도로 실행합니다.")
