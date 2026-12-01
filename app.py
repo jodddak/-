@@ -20017,7 +20017,9 @@ def _gc_manual_target_key(campaign, target):
 GC_LIVE_PREFIX = "__live__|"
 # 라이브 소재 목록을 넣는 매체 — 상태 API가 없는 GFA. (화면 이름 → 실제 탭들)
 GC_LIVE_MEDIA = {"네이버 GFA MO (자사몰)": [GFA_MO_OWN], "네이버 GFA PC (자사몰)": [GFA_PC_OWN],
-                 "네이버 GFA 외부몰 (PC·MO)": [GFA_PC_EXT, GFA_MO_EXT, "네이버 GFA (외부몰)"]}
+                 "네이버 GFA 외부몰 (PC·MO)": [GFA_PC_EXT, GFA_MO_EXT, "네이버 GFA (외부몰)"],
+                 # 크리테오는 광고세트 ON/OFF만 API로 오고 배너(광고) 단위는 못 믿는다 — 배너 목록을 같이 쓴다
+                 "크리테오": ["크리테오"]}
 
 
 def _gc_live_status(tab, r, m, manual):
@@ -20164,6 +20166,12 @@ def cr_onoff(tab: str, r, media, status_map: dict, last_map: dict, ch_max: dict,
     _live = None
     if manual and not (status_map or {}).get(("__ads__", tab)):
         _live = _gc_live_status(tab, r, m, manual)
+    elif manual and tab == "크리테오":
+        # 배너 목록이 있고 그 캠페인 키워드(스태틱 등)에 걸리는 줄인데 목록에 없는 배너면 OFF.
+        # 목록에 있으면 광고세트 상태(API)를 그대로 본다. 키워드에 안 걸리는 줄(다이나믹)은 API.
+        _cl = _gc_live_status(tab, r, m, manual)
+        if _cl and _cl[1] is False and "없는 소재" in _cl[2]:
+            return _cl
     if manual:
         tgt0 = str((r.get("target") if hasattr(r, "get") else "") or "").strip()
         _today = kst_today().isoformat()
