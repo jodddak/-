@@ -20215,8 +20215,21 @@ def cr_onoff(tab: str, r, media, status_map: dict, last_map: dict, ch_max: dict,
                for a in _ads_all):
             return "OFF", False, "이 광고세트에 지금 없음(매체 API)"
         return "미확인", None, "이 캠페인·광고세트 상태 연결 미확인"
-    if ent and _camp and _ads_all:
-        return "미확인", None, "캠페인별 광고 상태 연결 미확인"
+    if ent and _ads_all:
+        # 광고세트 실적이 안 붙은 줄(GA 방문만 남은 옛 소재 등) — 이 캠페인(들)에 같은 소재 광고가
+        # 하나라도 켜져 있으면 ON, 있는데 다 꺼졌거나 아예 없으면 OFF. 매체 광고 목록이 전부라서 추측이 아니다.
+        _camps = [c for c in re.split(r"\s*\+\s*", _camp or "") if c.strip()] or \
+                 [str(c) for c in (m.get("campaigns") or []) if str(c).strip()]
+        if _camps:
+            _nk = {k[1] for k in keys}
+            _same = [a for a in _ads_all if _creative_image_key(str(a.get("name") or "")) in _nk
+                     and any(_ceq(a.get("campaign"), c) for c in _camps)]
+            _on_s = [a for a in _same if a.get("on")]
+            if _on_s:
+                return "ON", True, "매체 API 상태 · " + str(_on_s[0].get("why") or "켜짐")
+            if _same:
+                return "OFF", False, "매체 API 상태 · " + str(_same[0].get("why") or "꺼짐")
+            return "OFF", False, "이 캠페인에 지금 없음(매체 API)"
     if ent:
         tgt = str((r.get("target") if hasattr(r, "get") else "") or "").strip()
         # ① 이 줄에 실제로 붙인 광고세트 이름(정확히 같은 것) → ② 타겟팅과 이름이 같은 것
