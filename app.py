@@ -20014,6 +20014,101 @@ def _gc_manual_target_key(campaign, target):
                                             str(target or "").strip()], ensure_ascii=False)
 
 
+GC_LIVE_PREFIX = "__live__|"
+# 라이브 소재 목록을 넣는 매체 — 상태 API가 없는 GFA. (화면 이름 → 실제 탭들)
+GC_LIVE_MEDIA = {"네이버 GFA MO (자사몰)": [GFA_MO_OWN], "네이버 GFA PC (자사몰)": [GFA_PC_OWN],
+                 "네이버 GFA 외부몰 (PC·MO)": [GFA_PC_EXT, GFA_MO_EXT, "네이버 GFA (외부몰)"]}
+
+
+def _gc_live_status(tab, r, m, manual):
+    """라이브 소재 목록으로 판정한다 — (표시, 켜짐, 설명) 또는 목록이 없으면 None.
+    목록의 캠페인 키워드(수트·아우터… 또는 광고그룹 이름 방문자180일 등)가 이 줄의 캠페인 이름
+    조각이나 광고그룹 이름과 같으면 그 키워드의 소재 목록에 있을 때만 ON. 어느 키워드에도 안 걸리는
+    캠페인(끝난 블랙프라이데이 등)은 OFF."""
+    live = (manual or {}).get(("__live__", tab))
+    if not live:
+        return None
+    d = (manual or {}).get(("__live_date__", tab), "")
+    camp = _gc_status_campaign(r, m) or ""
+    camps = [camp] if camp else [str(c) for c in (m.get("campaigns") or [])]
+    toks = {_gc_tgt_norm(t) for c in camps for t in re.split(r"[_\s]+", str(c)) if t}
+    sets_ = {_gc_tgt_norm(a) for a in str(m.get("_adset") or "").split(",") if a.strip()}
+    tgt = str((r.get("target") if hasattr(r, "get") else "") or "").strip()
+    if tgt and tgt not in ("(미설정)", "(규칙 외)", "(타겟팅 없음)"):
+        sets_.add(_gc_tgt_norm(tgt))
+    names = [m.get("name"), (r.get("cre_title") if hasattr(r, "get") else None),
+             (r.get("cre_name") if hasattr(r, "get") else None)]
+    nks = {_creative_image_key(str(n)) for n in names if n}
+    kws = [kw for kw in live if kw and (kw in toks or kw in sets_)]
+    if not kws:
+        return "OFF", False, f"라이브 소재 목록({d[:10]})에 없는 캠페인"
+    if any(nks & live[kw] for kw in kws):
+        return "ON", True, f"라이브 소재 목록 {d[:10]}"
+    return "OFF", False, f"라이브 소재 목록({d[:10]})에 없는 소재"
+
+
+def _gc_live_list_editor():
+    """라이브 소재 목록 입력 — 상태 API가 없는 GFA는 리포트에 ON/OFF가 없어 '최근 집행일'로
+    추정했다. 담당자가 정리한 '지금 켜진 소재' 목록을 붙여 넣으면 그걸로 캠페인·그룹·소재 ON/OFF를 정한다."""
+    man = load_manual_status()
+    with st.expander("📋 라이브 소재 목록 — GFA(상태 API 없음) ON/OFF 기준", expanded=False):
+        st.caption("한 줄에 캠페인 하나: `수트: 261112_파인울수트그레이, 261120_트윌블레이저` 처럼 적습니다. "
+                   "앞의 키워드는 캠페인 이름 조각(수트·아우터·베스트·셔츠) 또는 광고그룹 이름(방문자180일·패션관심타겟)입니다. "
+                   "저장하면 그 매체의 예전 목록을 지우고 새 목록만 ON, 목록에 없는 소재·캠페인은 OFF로 봅니다. "
+                   "메타·구글·카카오모먼트·크리테오는 매체 API로 캠페인·그룹·소재 상태를 바로 받습니다.")
+        cur = []
+        for lab, tabs in GC_LIVE_MEDIA.items():
+            live = man.get(("__live__", tabs[0]))
+            if live:
+                cur.append(f"**{lab}** ({man.get(('__live_date__', tabs[0]), '')})  \n" + "  \n".join(
+                    f"{kw}: {len(v)}개" for kw, v in sorted(live.items())))
+        if cur:
+            st.markdown("  \n".join(cur))
+        sel = st.selectbox("매체", list(GC_LIVE_MEDIA), key="gc_live_media")
+        txt = st.text_area("라이브 소재 (캠페인: 소재, 소재 …)", key="gc_live_text", height=140)
+        if st.button("💾 라이브 목록 저장", key="gc_live_save"):
+            parsed = []
+            for line in str(txt or "").splitlines():
+                if ":" not in line and "\t" not in line:
+                    continue
+                kw, rest = re.split(r"[:\t]", line, maxsplit=1)
+                kw = kw.strip()
+                for nm in re.split(r"[,，\t]", rest):
+                    nm = nm.strip()
+                    if kw and nm:
+                        parsed.append((kw, nm))
+            if not parsed:
+                st.warning("읽은 소재가 없습니다. `캠페인: 소재, 소재` 형식으로 적어주세요.")
+                return
+            _now = (datetime.utcnow() + timedelta(hours=9)).strftime("%Y-%m-%d %H:%M")
+            rows = []
+            try:
+                old = load_table("creative_status_manual")
+            except Exception:
+                old = None
+            for tab in GC_LIVE_MEDIA[sel]:
+                ch = GC_LIVE_PREFIX + tab
+                if old is not None and not old.empty and "channel" in old.columns:
+                    for _, r0 in old[old["channel"].astype(str) == ch].iterrows():
+                        rows.append(dict(channel=ch, creative=str(r0.get("creative") or ""),
+                                         target=str(r0.get("target") or ""), status="OFF", updated_at=_now))
+                for kw, nm in parsed:
+                    rows.append(dict(channel=ch, creative=nm, target=kw, status="ON", updated_at=_now))
+            frame = pd.DataFrame(rows).drop_duplicates(["channel", "creative", "target"], keep="last")
+            if save_table("creative_status_manual", frame, "channel,creative,target", "라이브 소재 목록"):
+                try:
+                    _load_table_raw.clear("creative_status_manual")
+                except Exception:
+                    try:
+                        _load_table_raw.clear()
+                    except Exception:
+                        pass
+                st.success(f"{sel} 라이브 소재 {len(parsed)}개 저장 — 표에 바로 반영합니다.")
+                st.rerun()
+            else:
+                st.error("저장 실패 — creative_status_manual 표 연결을 확인해주세요.")
+
+
 def load_manual_status() -> dict:
     """대시보드에서 직접 체크한 ON/OFF {(매체탭, 소재키, 타겟팅): (상태, 체크한 날)}.
     GFA처럼 상태 API가 없는 매체용. 표가 아직 없으면 빈 값."""
@@ -20025,11 +20120,22 @@ def load_manual_status() -> dict:
     if t is None or t.empty or "creative" not in t.columns:
         return out
     for _, r in t.iterrows():
-        k = (str(r.get("channel") or ""), _creative_image_key(str(r.get("creative") or "")),
-             str(r.get("target") or ""))
+        _ch = str(r.get("channel") or "")
         stt = str(r.get("status") or "").upper()
+        if _ch.startswith(GC_LIVE_PREFIX):
+            # 라이브 소재 목록 — {('__live__', 탭): {캠페인 키워드: {소재키}}}, ('__live_date__', 탭): 날짜
+            if stt == "ON":
+                _tab = _ch[len(GC_LIVE_PREFIX):]
+                _kw = _gc_tgt_norm(r.get("target") or "")
+                out.setdefault(("__live__", _tab), {}).setdefault(_kw, set()).add(
+                    _creative_image_key(str(r.get("creative") or "")))
+                _d = str(r.get("updated_at") or "")[:16]
+                if _d > out.get(("__live_date__", _tab), ""):
+                    out[("__live_date__", _tab)] = _d
+            continue
+        k = (_ch, _creative_image_key(str(r.get("creative") or "")), str(r.get("target") or ""))
         if stt in ("ON", "OFF"):
-            out[k] = (stt, str(r.get("updated_at") or "")[:10])
+            out[k] = (stt, str(r.get("updated_at") or "")[:16])
     # 방금 표에서 바꾼 값 — 저장은 바로 하되 캐시를 통째로 비우지 않으므로(그러면 모든 표를
     # 다시 읽어 느렸다) 이번 세션에서 바꾼 값을 위에 덮어 쓴다.
     try:
@@ -20053,6 +20159,11 @@ def cr_onoff(tab: str, r, media, status_map: dict, last_map: dict, ch_max: dict,
     keys = [(tab, _creative_image_key(str(n))) for n in names if n]
     # ① 직접 체크한 값(GFA 등) — 이 줄의 타겟팅 → 소재 전체 순으로 본다
     ent = next((status_map[k] for k in keys if k in status_map), None)
+    # ⓪ 라이브 소재 목록(GFA 등 상태 API가 없는 매체) — 담당자가 적어 준 지금 켜진 소재.
+    #    그 뒤에 표에서 직접 바꾼 값(더 최근)이 있으면 그걸 쓴다.
+    _live = None
+    if manual and not (status_map or {}).get(("__ads__", tab)):
+        _live = _gc_live_status(tab, r, m, manual)
     if manual:
         tgt0 = str((r.get("target") if hasattr(r, "get") else "") or "").strip()
         _today = kst_today().isoformat()
@@ -20068,8 +20179,12 @@ def cr_onoff(tab: str, r, media, status_map: dict, last_map: dict, ch_max: dict,
             # 어긋나지 않게 무시한다(직접 체크는 API가 없는 GFA 등에서만 쓴다).
             if hit and (ent or (status_map or {}).get(("__ads__", tab))):
                 continue
+            if hit and _live and str(hit[1]) < str(manual.get(("__live_date__", tab), "")):
+                continue       # 라이브 목록이 더 최근이면 예전 직접 체크는 안 쓴다
             if hit:
                 return hit[0], hit[0] == "ON", f"직접 체크 {hit[1]}"
+    if _live:
+        return _live
     # ② 지금 매체 상태(API) — **이 줄의 캠페인(·광고세트)** 것만 본다.
     #    같은 소재가 수트_260929·수트_리타겟팅처럼 여러 캠페인에 있어서, 소재 이름만으로 보면
     #    다른 캠페인 광고가 켜져 있다는 이유로 꺼진 줄도 ON으로 나왔다.
@@ -21172,7 +21287,7 @@ def _gc_status_table_body(card, recs, label, height, ti):
     if save_table("creative_status_manual", frame, "channel,creative,target", "소재 옆 ON/OFF 선택"):
         _ov = dict(st.session_state.get("gc_manual_overlay") or {})
         for k in keys_out:
-            _ov[k] = (status, _now[:10])
+            _ov[k] = (status, _now)
         st.session_state["gc_manual_overlay"] = _ov
         _who = rows_out[0]["creative"] if len(rows_out) == 1 else f"{len(rows_out)}개 소재"
         st.toast(f"{_who} → {status} 저장" + (f" (캠페인 미확인 {skipped}개 제외)" if skipped else ""))
@@ -21543,6 +21658,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                    + (" · 일부 매체 조회 실패: " + "; ".join(map(str, _status_errs))[:200] if _status_errs else ""))
     else:
         st.caption("광고 상태를 매체에서 못 받아 최근 집행일로 추정합니다.")
+    _gc_live_list_editor()
     _gp = (_status_map or {}).get(("__gfa_probe__", GFA_MO_OWN))
     if _gp:
         with st.expander("🔎 GFA 상태 API 진단 (캠페인·광고그룹·소재 ON/OFF)", expanded=False):
