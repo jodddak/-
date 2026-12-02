@@ -19439,11 +19439,22 @@ def _gc_status_get(force: bool = False) -> tuple:
     return _gc_status_meta_overlay(_gc_status_get_raw(force))
 
 
+GC_STATUS_SYNC_SEC = 600
+
+
 def _gc_status_get_raw(force: bool = False) -> tuple:
     g = _gc_status_holder()
     _GC_STATUS_LOCK = g["lock"]
-    if force or g["data"] is None:
-        data = _gc_status_fetch_now()
+    # 오래 쉬었다 연 첫 화면(10분 넘게 지난 상태)은 **기다렸다가 새로 받는다** — 예전엔 뒤에서 받는
+    # 동안 2시간 넘은 상태(12/02 15:01)를 그대로 보여줘서, 그 사이 끈 카카오·구글·크리테오 소재가 ON으로 보였다.
+    if force or g["data"] is None or time.time() - g["at"] > GC_STATUS_SYNC_SEC:
+        try:
+            with st.spinner("광고 ON/OFF 상태를 매체에서 새로 받는 중…"):
+                data = _gc_status_fetch_now()
+        except Exception:
+            if g["data"] is None:
+                raise
+            return g["data"]
         with _GC_STATUS_LOCK:
             g["data"], g["at"] = data, time.time()
         return data
