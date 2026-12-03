@@ -22808,7 +22808,6 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
         if label != _sel_tab and not _gc_render_all:
             continue
         with _gc_tab_ctx(label):
-            _render_gfa_inventory_form(label, start, end, key=f"gc_inventory_{ti}")
             # TOTAL은 '평소에 같이 보는 매체'의 합이다. 맨즈탭처럼 별도 시트로 관리하는
             # 매체를 섞으면 다른 리포트와 숫자가 안 맞아서, 자기 탭에서만 보이게 한다.
             keep = list(_total_keep) if label == "TOTAL" else [label]
@@ -23439,6 +23438,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     _left_f = [(k, v) for k, v in _left_f
                                if _detail_left_label(v, k) == detail_target]
 
+            # GFA 신규 소재 등록(실적 0)은 필터들(타겟팅·품목·세부 타겟팅) 아래에 둔다(2026-12-03 요청).
+            _render_gfa_inventory_form(label, start, end, key=f"gc_inventory_{ti}")
             # 지금 보고 있는 조건 — 배지·제목·엑셀 시트에 그대로 쓴다
             _view_bits = [b for b in (seg if seg != GC_SEG_ALL else "",
                                       item if item != GC_ITEM_ALL else "",
