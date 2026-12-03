@@ -18675,7 +18675,7 @@ def _gc_detail_target_label(row):
 
 
 def _gc_gfa_target_matches(target, choice):
-    if choice == "전체":
+    if choice in ("전체", "TOTAL"):
         return True
     text = _gc_tgt_norm(target)
     words = {"패션 관심타겟 (신규)": "패션관심",
@@ -18702,7 +18702,9 @@ def _gc_filter_left(left, seg, item, row_of):
 # 소재명이 가장 정확하다(같은 PMax 캠페인 안에 수트·셔츠 소재가 섞여 있다). 소재명에 품목
 # 말이 없을 때만(다이나믹_리텐션, 출근룩 등) 캠페인 이름(STCO_셔츠_전환)으로 물러난다.
 # 순서가 중요하다: '수트'를 먼저 봐야 '수트자켓'이 아우터로 안 빠진다.
-GC_ITEM_ALL = "전체"
+GC_ITEM_ALL = "TOTAL"
+# 캠페인·세부 타겟팅·디바이스 줄의 '전체' 버튼도 TOTAL로 통일(2026-12-03 요청, 전 매체)
+GC_DETAIL_ALL = "TOTAL"
 GC_ITEM_SUIT, GC_ITEM_OUTER, GC_ITEM_INNER = "수트", "아우터", "이너(셔츠 등)"
 GC_ITEM_AB = "A/B테스트"
 # 행사·기획 캠페인은 소재가 수트든 셔츠든 **캠페인 기준으로** 따로 묶고, 일반 품목(수트·아우터·이너)
@@ -18796,6 +18798,10 @@ def _gc_choice(label: str, options: list, key: str, counts: dict = None, off=Non
     # 개수는 '보여주기'로만 붙인다(format_func). 값에 넣으면 타겟팅을 바꿔 개수가 달라질 때
     # 고른 품목이 '없는 값'이 되어 전체로 풀려버린다.
     off = set(off or ())
+    # 버튼 이름이 바뀌어('전체'→'TOTAL') 예전에 저장된 선택값이 목록에 없으면 첫 번째(TOTAL)로 되돌린다
+    if key in st.session_state and st.session_state.get(key) is not None \
+            and st.session_state.get(key) not in options:
+        st.session_state.pop(key, None)
     fmt = (lambda o: (f"{o} - OFF" if o in off else str(o))
            + (f" ({counts[o]})" if counts and o in counts else ""))
     if hasattr(st, "segmented_control"):
@@ -21412,12 +21418,16 @@ window.addEventListener('message',function(event){
     return st.components.v1.declare_component("stco_inline_onoff", path=str(folder))
 
 
-def _render_gfa_inventory_form(label, start, end, key):
-    if not label.startswith("네이버 GFA"):
+def _render_gfa_inventory_form(label, start, end, key, channels=None):
+    """channels를 주면(디바이스 TOTAL 화면) 폼 안에서 어느 기기 탭에 등록할지 고른다."""
+    channels = [c for c in (channels or []) if str(c).startswith("네이버 GFA")]
+    if not channels and not label.startswith("네이버 GFA"):
         return
     with st.expander("➕ 보고서에 없는 신규 소재 등록 (실적 0)"):
         st.caption("GFA는 업로드한 보고서의 소재만 가져옵니다. 아직 노출되지 않아 보고서에 없는 소재는 여기서 등록하세요. 광고비·클릭 합계는 바뀌지 않습니다. 이미 집행된 소재는 일별 보고서를 다시 업로드하세요.")
         with st.form(key):
+            if channels:
+                label = st.selectbox("디바이스 (등록할 매체 탭)", channels, key=key + "_channel")
             campaign = st.text_input("캠페인 이름", key=key + "_campaign")
             adset = st.text_input("광고 그룹 이름", key=key + "_adset")
             registered = st.date_input("소재 등록일", value=end, key=key + "_date")
@@ -22470,6 +22480,16 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                              label_visibility="collapsed")
     if _sel_disp not in disp_labels:        # 같은 버튼을 다시 눌러 선택이 풀린 경우
         _sel_disp = disp_labels[0]
+    # 디바이스 TOTAL(2026-12-03 요청) — PC·MO(·기기 미구분)를 한 표로 합쳐 보는 화면용 탭.
+    # 실제 매체 탭이 아니라 화면 전용이다(엑셀은 그대로 PC·MO 시트 따로).
+    _gc_dev_combo, _gc_dev_combo_name = {}, {}
+    for _g in disp_labels:
+        _ms = [t for t, (g, dv) in _dev_of.items() if g == _g]
+        if len(_ms) >= 2:
+            _ck = f"__DEVTOTAL__{_g}"
+            _gc_dev_combo[_ck] = _ms
+            _gc_dev_combo_name[_ck] = _g
+    tab_labels = tab_labels + list(_gc_dev_combo)
     _members = [(t, dv) for t, (g, dv) in _dev_of.items() if g == _sel_disp]
     _members.sort(key=lambda x: ["PC", "MO", "기기 미구분"].index(x[1]))
     if _members:
@@ -22479,8 +22499,11 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             _dc1, _dc2 = st.columns([0.09, 0.91])
             _dc1.markdown('<div class="gc-flt-lbl">디바이스</div>', unsafe_allow_html=True)
             with _dc2:
-                _sel_dev = _gc_choice("디바이스", _dvs, key=f"gc_device_{_sel_disp}")
-        _sel_tab = dict((dv, t) for t, dv in _members).get(_sel_dev, _members[0][0])
+                _sel_dev = _gc_choice("디바이스", [GC_DETAIL_ALL] + _dvs, key=f"gc_device_{_sel_disp}")
+        if _sel_dev == GC_DETAIL_ALL:
+            _sel_tab = f"__DEVTOTAL__{_sel_disp}"
+        else:
+            _sel_tab = dict((dv, t) for t, dv in _members).get(_sel_dev, _members[0][0])
     else:
         _sel_tab = _sel_disp if _sel_disp in tab_labels else tab_labels[0]
         if _sel_tab == KAKAO_MOMENT_CHANNEL:
@@ -22488,7 +22511,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             _dc1, _dc2 = st.columns([0.09, 0.91])
             _dc1.markdown('<div class="gc-flt-lbl">디바이스</div>', unsafe_allow_html=True)
             with _dc2:
-                _gc_choice("디바이스", ["전체", "PC", "MO"], key=f"gc_device_{KAKAO_MOMENT_CHANNEL}")
+                _gc_choice("디바이스", [GC_DETAIL_ALL, "PC", "MO"], key=f"gc_device_{KAKAO_MOMENT_CHANNEL}")
             if _gc_kdev:
                 st.caption(f"📱 카카오모먼트 **{_gc_kdev}** 몫만 보는 중 — 노출·클릭·광고비는 카카오 소재 디바이스 보고서, "
                            "GA 구매·매출·회원가입은 GA4 기기(데스크톱=PC, 모바일·태블릿=MO) 비중으로 소재마다 나눈 값입니다.")
@@ -22805,18 +22828,24 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
     # (광고비가 있으면 지금 돌리는 것이고, 구매가 있으면 매출을 만든 것이라 둘 다 남긴다.)
     _pm("소재 줄 만들기")
     for ti, label in enumerate(tab_labels):
-        if label != _sel_tab and not _gc_render_all:
+        if label != _sel_tab and (not _gc_render_all or label in _gc_dev_combo):
             continue
         with _gc_tab_ctx(label):
             # TOTAL은 '평소에 같이 보는 매체'의 합이다. 맨즈탭처럼 별도 시트로 관리하는
             # 매체를 섞으면 다른 리포트와 숫자가 안 맞아서, 자기 탭에서만 보이게 한다.
-            keep = list(_total_keep) if label == "TOTAL" else [label]
+            # 디바이스 TOTAL(_combo)은 같은 매체의 PC·MO(·기기 미구분) 탭을 합친 화면 전용 탭이다.
+            _combo = _gc_dev_combo.get(label)
+            _multi = label == "TOTAL" or bool(_combo)
+            _lbl_name = (_gc_dev_combo_name[label] + " TOTAL") if _combo else label
+            _gfa_own = label in (GFA_PC_OWN, GFA_MO_OWN) or bool(
+                _combo and set(_combo) <= {GFA_PC_OWN, GFA_MO_OWN})
+            keep = list(_total_keep) if label == "TOTAL" else (list(_combo) if _combo else [label])
             ch_keep = keep
             rows = rows_all[rows_all["channel"].isin(keep)].copy()
 
             def _tab_of(r=None, m=None):
                 """TOTAL 탭에서는 줄마다 원래 매체 탭으로 ON/OFF 상태를 찾는다."""
-                if label != "TOTAL":
+                if not _multi:
                     return label
                 ch = (r.get("channel") if r is not None and hasattr(r, "get") else None)
                 if ch:
@@ -22849,7 +22878,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             # 필터 후에 붙이면, 두 타겟팅에 걸친 소재가 한 줄만 남아 광고비를 100% 받는다
             # (신규 보기·리타 보기에 각각 전액 → 합치면 2배). 먼저 전체 줄에 나눠 붙이고
             # 그다음 줄을 거른다.
-            _media_basis = (label in EXT_TABS) or (label == "네이버 GFA (외부몰)")
+            _media_basis = (label in EXT_TABS) or (label == "네이버 GFA (외부몰)") or bool(
+                _combo and all(c in EXT_TABS or c == "네이버 GFA (외부몰)" for c in _combo))
             if _media_basis:
                 for k, m in media_map.items():
                     if k[0] in ch_keep:
@@ -23027,7 +23057,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             # 구글(검토 중)·크리테오(11/10 등록 배너)처럼 막 켠 블프 캠페인·소재도 실적 전부터 버튼을 둔다.
             if GC_ITEM_BF not in _item_cnt:
                 _sm_here = _status_map or {}
-                _bf_live = label in (GFA_PC_OWN, GFA_MO_OWN) or any(
+                _bf_live = _gfa_own or any(
                     _gc_is_bf(a.get("campaign")) or _gc_is_bf_creative(a.get("name"))
                     for a in _sm_here.get(("__ads__", label), []) if isinstance(a, dict)) or any(
                     _gc_is_bf(e[0]) for k, v in _sm_here.items()
@@ -23040,7 +23070,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             # GFA처럼 광고별 ON/OFF를 API로 못 받는 매체는 켜진 광고가 없는 것으로 보아 회색이다.
             _ads_for = [a for _k, _v in (_status_map or {}).items()
                         if isinstance(_k, tuple) and len(_k) == 2 and _k[0] == "__ads__"
-                        and (label == "TOTAL" or _k[1] == label)
+                        and (label == "TOTAL" or _k[1] in keep)
                         for a in (_v or []) if isinstance(a, dict)]
             # 켜진 광고들의 품목(캠페인 이름 → 없으면 광고 이름으로)
             _on_items = {(_gc_zero_batch([a.get("campaign")], a.get("adset"))
@@ -23051,7 +23081,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             # 구글은 광고 목록(__ads__) 없이 (캠페인, 켜짐) 짝만 온다 — 켜진 블프 캠페인이 있으면 켜진 것으로
             if any(isinstance(e, tuple) and len(e) >= 2 and e[1] and _gc_is_bf(e[0])
                    for _k, _v in (_status_map or {}).items()
-                   if isinstance(_k, tuple) and _k and (label == "TOTAL" or _k[0] == label)
+                   if isinstance(_k, tuple) and _k and (label == "TOTAL" or _k[0] in keep)
                    and isinstance(_v, list) for e in _v):
                 _on_items.add(GC_ITEM_BF)
             # 데일리 캠페인(카카오모먼트·외부몰)이 켜져 있으면 '데일리' 품목도 켜진 것
@@ -23060,7 +23090,9 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                    for a in _ads_for):
                 _on_items.add(GC_ITEM_DAILY)
             _item_off = set()
-            for _it in _item_cnt:
+
+            def _item_off_for(label, _it):
+                # 디바이스 TOTAL은 PC·MO 탭마다 따로 판단해서 **모두 꺼졌을 때만** 회색으로 둔다
                 if label == GFA_PC_OWN:
                     # GFA는 상태 API가 없다 — 담당자 확인(2026-11-10 관리자 화면): PC 자사몰은
                     # 블랙프라이데이_PC만 켜짐(베스트_PC도 꺼짐)
@@ -23077,6 +23109,10 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     _off = False
                 else:
                     _off = _it not in _on_items
+                return _off
+            for _it in _item_cnt:
+                _off = (all(_item_off_for(_m, _it) for _m in _combo) if _combo
+                        else _item_off_for(label, _it))
                 if _off:
                     _item_off.add(_it)
             if len(_item_cnt) >= 2:    # 품목이 하나뿐이면 고를 게 없다
@@ -23090,7 +23126,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 if _item_off:
                     _gc_paint_off()
                 if item == GC_ITEM_BF and not _item_cnt.get(GC_ITEM_BF):
-                    if label in (GFA_PC_OWN, GFA_MO_OWN):
+                    if _gfa_own:
                         st.info("GFA 블랙프라이데이 캠페인 실적이 아직 안 들어왔습니다. GFA 소재 실적은 보고서 "
                                 "업로드로 들어오니, 블랙프라이데이 기간이 포함된 GFA 보고서를 올리면 채워집니다.")
                     else:
@@ -23103,7 +23139,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 rows = _gc_filter_rows(rows, seg, item)
             _left_f = _gc_filter_left(_left_all, seg, item, _left_row)
 
-            manager_campaign = "전체"
+            manager_campaign = GC_DETAIL_ALL
             # 캠페인 줄은 GFA·메타에선 빼둔다(품목·세부 타겟팅과 겹쳐 더 헷갈린다). 구글은 아래
             # 세부 타겟팅 자리에 캠페인 버튼이 나온다.
             if False:
@@ -23114,13 +23150,13 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 if _campaign_choices:
                     _cc1, _cc2 = st.columns([0.09, 0.91])
                     _cc1.markdown('<div class="gc-flt-lbl">캠페인</div>', unsafe_allow_html=True)
-                    _campaign_options = ["전체"] + sorted(_campaign_choices)
+                    _campaign_options = [GC_DETAIL_ALL] + sorted(_campaign_choices)
                     _campaign_key = f"gc_manager_campaign_{ti}"
                     if st.session_state.get(_campaign_key) not in _campaign_options:
                         st.session_state.pop(_campaign_key, None)
                     with _cc2:
                         manager_campaign = _gc_choice("캠페인", _campaign_options, key=_campaign_key)
-                    if manager_campaign != "전체":
+                    if manager_campaign != GC_DETAIL_ALL:
                         if not rows.empty:
                             rows = rows[rows.apply(lambda r: _gc_actual_campaign_label(r) == manager_campaign, axis=1)].copy()
                         _left_f = [(k, v) for k, v in _left_f if _campaign_of_left(v, k) == manager_campaign]
@@ -23196,7 +23232,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 return _gc_detail_target_label(_with_current_group_state(r))
 
             # Show actual ad-group choices for every media tab, including Meta.
-            detail_target = "전체"
+            detail_target = GC_DETAIL_ALL
             def _detail_left_label(v, k):
                 if label == "구글":
                     return _gc_google_detail_label(dict(_media=v, campaign=v.get("campaign")),
@@ -23255,7 +23291,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             # **쇼핑관심타겟·방문자180일 두 그룹만 켜짐**, 나머지(_0929·_0930·_261006·_이전·
             # 패션관심타겟 등)는 꺼짐. 단 고객감사제·A/B테스트 캠페인은 이 규칙에서 뺀다.
             _lab_camps = {}
-            if label in (GFA_PC_OWN, GFA_MO_OWN):
+            if label in (GFA_PC_OWN, GFA_MO_OWN):   # 디바이스 TOTAL은 아래 _gfa_fix가 줄마다 판정
                 for _, _r0 in _detail_pool_rows.iterrows():
                     _lab_camps.setdefault(_raw_row_label(_r0), set()).add(
                         str(_gc_actual_campaign_label(_r0) or "").split(" · ")[0])
@@ -23265,6 +23301,10 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             _GFA_ON = {"쇼핑관심타겟", "방문자180일"}
 
             def _ads_state(lab):
+                if _combo:
+                    # 디바이스 TOTAL — 같은 그룹 이름이 PC에선 꺼지고 MO에선 켜질 수 있어 묶음으로
+                    # 정하지 않는다. 켜짐/꺼짐은 _gfa_fix가 줄마다 그 줄의 기기 탭 규칙으로 붙인다.
+                    return None
                 if label == GFA_PC_OWN:
                     # 2026-11-10 관리자 화면: PC 자사몰은 블랙프라이데이_PC만 켜짐
                     return _gc_is_bf(lab) or any(_gc_is_bf(c) for c in _lab_camps.get(lab, set()))
@@ -23317,9 +23357,13 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 if _fixed != _x:
                     _off_alias[_x] = _fixed
 
-            def _gfa_fix(_l, _camp):
+            _gfa_fix_label = label
+
+            def _gfa_fix(_l, _camp, _sub=None):
                 # GFA 자사몰: 줄마다 **그 줄의 캠페인**으로 규칙을 건다(라벨을 여러 캠페인이 같이 쓰면
                 # 묶음 판정이 꼬여 수트 '쇼핑관심타겟_이전'이 OFF 없이 남았다).
+                # 디바이스 TOTAL에서는 _sub(그 줄의 실제 기기 탭)로 판정한다.
+                label = _sub if (_combo and _sub) else _gfa_fix_label
                 if label not in (GFA_PC_OWN, GFA_MO_OWN):
                     return _l
                 _c = str(_camp or "").split(" · ")[0]
@@ -23355,11 +23399,12 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                         _r2 = r.copy() if hasattr(r, "copy") else dict(r)
                         _r2["target"] = _c
                         _l = _raw_row_label(_r2)
-                return _gfa_fix(_off_alias.get(_l, _l), _gc_actual_campaign_label(r))
+                return _gfa_fix(_off_alias.get(_l, _l), _gc_actual_campaign_label(r),
+                                (r.get("channel") if hasattr(r, "get") else None))
 
             def _detail_left_label(v, k):
                 _l = _raw_left_label(v, k)
-                return _gfa_fix(_off_alias.get(_l, _l), v.get("campaign"))
+                return _gfa_fix(_off_alias.get(_l, _l), v.get("campaign"), (k[0] if k else None))
             if label == "구글":
                 # Explicitly exclude unresolved campaigns from this performance view.
                 # 2026-11-18: '캠페인 미확인' 줄도 남긴다 — 빼면 GA 구매·매출이 채널 성과보다 모자랐다
@@ -23370,7 +23415,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 _groups.update(_detail_left_label(v, k) for k, v in _left_all)
             if _groups - {"그룹 미확인"}:
                 # 버전(v1·v2…)이 있으면 v1 신규 → v1 리타 → v2 신규 → v2 리타 순(2026-11-12 요청, 전 매체).
-                _target_options = ["전체"] + sorted(_groups,
+                _target_options = [GC_DETAIL_ALL] + sorted(_groups,
                     key=lambda x: (" - OFF" in x, _gc_group_version(x), "리타겟팅" in x,
                                    "패션 관심타겟" in x, x == "그룹 미확인", x))
                 _detail_counts = {choice: (
@@ -23379,7 +23424,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     for choice in _target_options[1:]}
                 # 지금 고른 타겟팅·품목 안에 실제로 있는 광고세트만 버튼으로 보여준다
                 # (A/B테스트를 고르면 그 캠페인의 광고세트 2개만 — 0개짜리는 숨긴다).
-                _target_options = ["전체"] + [c for c in _target_options[1:]
+                _target_options = [GC_DETAIL_ALL] + [c for c in _target_options[1:]
                                               if _detail_counts.get(c)]
                 # 구글 캠페인 버튼 — 구글 API에서 꺼진(켜진 애셋 그룹이 하나도 없는) 캠페인은
                 # ' - OFF' + 회색 + 맨 뒤로(품목 버튼과 같은 방식, 2026-11-18 블프 v1 끔).
@@ -23402,7 +23447,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                                else 10 if _it is None else 20 + GC_ITEMS.index(_it))
                         return (c in _camp_off or " - OFF" in c, c == "캠페인 미확인", _rk,
                                 _gc_group_version(c), "리타겟팅" in c, c)
-                    _target_options = ["전체"] + sorted(_target_options[1:], key=_gcamp_key)
+                    _target_options = [GC_DETAIL_ALL] + sorted(_target_options[1:], key=_gcamp_key)
                 _detail_key = f"gc_detail_target_{ti}"
                 if st.session_state.get(_detail_key) not in _target_options:
                     st.session_state.pop(_detail_key, None)
@@ -23421,7 +23466,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 if label == "구글":
                     st.caption("구글은 광고 관리자 캠페인명으로 구분합니다. 선택 기간에 집행된 과거 캠페인도 포함됩니다. "
                                "캠페인을 못 붙인 줄은 '캠페인 미확인'으로 따로 모읍니다.")
-                if detail_target != "전체":
+                if detail_target != GC_DETAIL_ALL:
                     # 매체 실적이 없는 GA 줄은 GA utm 앞부분만 보고 묶음을 정했다. 그래서 다른
                     # 캠페인 옛 광고로 들어온 방문(260910_추석세일니트)이 광고 관리자엔 없는
                     # 광고세트 밑에 끼었다. 광고 목록(API)이 있는 매체는 **그 광고세트에 실제로
@@ -23439,12 +23484,13 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                                if _detail_left_label(v, k) == detail_target]
 
             # GFA 신규 소재 등록(실적 0)은 필터들(타겟팅·품목·세부 타겟팅) 아래에 둔다(2026-12-03 요청).
-            _render_gfa_inventory_form(label, start, end, key=f"gc_inventory_{ti}")
+            _render_gfa_inventory_form(label, start, end, key=f"gc_inventory_{ti}",
+                                       channels=_combo)
             # 지금 보고 있는 조건 — 배지·제목·엑셀 시트에 그대로 쓴다
             _view_bits = [b for b in (seg if seg != GC_SEG_ALL else "",
                                       item if item != GC_ITEM_ALL else "",
-                                      manager_campaign if manager_campaign != "전체" else "",
-                                      detail_target if detail_target != "전체" else "") if b]
+                                      manager_campaign if manager_campaign != GC_DETAIL_ALL else "",
+                                      detail_target if detail_target != GC_DETAIL_ALL else "") if b]
             view_lbl = " · ".join(_view_bits)
             if _view_bits and rows.empty and not _left_f:
                 st.info(f"이 매체에 **{view_lbl}** 소재가 없습니다.")
@@ -23459,7 +23505,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             if rows.empty and not _has_media:
                 # 광고비는 잡혀 있는데 소재 데이터만 없는 경우 — 무엇을 하면 채워지는지 알려준다.
                 _sp_here = {c: v for c, v in spend_row_by_ch.items()
-                            if _gc_channel(c) == label and float(v.get("cost", 0) or 0) > 0}
+                            if _gc_channel(c) in keep and float(v.get("cost", 0) or 0) > 0}
                 if _sp_here and label not in _ext_placeholders:
                     _i = sum(v["impressions"] for v in _sp_here.values())
                     _c2 = sum(v["clicks"] for v in _sp_here.values())
@@ -23729,7 +23775,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 _pm("ON/OFF·판정")
 
             # (미설정) 비중 경고 — 이 탭에 해당하는 것만
-            sub = per[per["_gc_ch"] == label]
+            sub = per[per["_gc_ch"].isin(keep)] if _combo else per[per["_gc_ch"] == label]
             t_ses = float(sub["sessions"].sum())
             unset = float(sub[sub["creative"] == "(미설정)"]["sessions"].sum())
             if t_ses > 0 and unset / t_ses > 0.2:
@@ -23815,9 +23861,10 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                            + sum(float((m or {}).get("media_rev", 0) or 0) for _, m in leftovers))
                 else:
                     _rv = tot_rev
-                _lines = cr_comment_lines(_cr_items, label + (f" ({view_lbl})" if view_lbl else ""),
+                _lines = cr_comment_lines(_cr_items, _lbl_name + (f" ({view_lbl})" if view_lbl else ""),
                                           tot_cost, _rv)
-                export_notes[label] = _lines
+                if not _combo:
+                    export_notes[label] = _lines
                 cmt = ('<div class="gc-cmt">'
                        + "".join(f"<div>{i}. {t}</div>" for i, t in enumerate(_lines, 1))
                        + "</div>")
@@ -23846,7 +23893,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 # GA 줄이 하나도 없는 탭(외부몰)은 코멘트를 안 쓴다 — 매출이 0으로 보일 뿐
                 # 실제로는 '알 수 없음'이라 '부진'이라고 단정하면 틀린 판단이 된다.
                 try:
-                    cmt = _gc_comment(rows, label, avg_roas)
+                    cmt = _gc_comment(rows, _lbl_name, avg_roas)
                 except Exception:
                     cmt = None
 
@@ -23854,10 +23901,12 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             body = []
             recs = []          # 엑셀용 — 화면 표와 같은 값을 같은 순서로 쌓는다
             for _, r in rows.iterrows():
-                if label == "TOTAL":     # TOTAL에서는 어느 매체 소재인지 아랫줄 앞에 적는다
+                if _multi:     # TOTAL에서는 어느 매체 소재인지(디바이스 TOTAL은 PC/MO) 아랫줄 앞에 적는다
                     r = r.copy()
+                    _chp = (_dev_of.get(r.get("channel"), (None, r.get("channel")))[1]
+                            if _combo else r.get("channel"))
                     r["key"] = str(r.get("key") or "").replace(
-                        '<span class="gc-sub">', f'<span class="gc-sub">{r.get("channel")} · ', 1)
+                        '<span class="gc-sub">', f'<span class="gc-sub">{_chp} · ', 1)
                 # 이미지는 화면 토글과 무관하게 찾아둔다(엑셀에는 넣을 수 있어야 하므로).
                 url = _gc_pick_image(r, img_map, store_idx)
                 body.append(_gc_row_html(r, r["_media"],
@@ -23881,7 +23930,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                         # 소재명 아래 설명은 캠페인만 — 'GA 방문 없음' 같은 꼬리는 판정 칸
                         # (유입 없음 / UTM 없음)에 이미 나와서 중복이라 뺐다.
                         "key": (f'{_nm}<span class="gc-sub">'
-                                + (f"{ch_k} · " if label == "TOTAL" else "")
+                                + (f"{(_dev_of.get(ch_k, (None, ch_k))[1] if _combo else ch_k)} · "
+                                   if _multi else "")
                                 + f'{str(m.get("campaign") or "").strip() or ch_k}'
                                 + (f' · {str(m.get("_adset") or "").strip()}'
                                    if str(m.get("_adset") or "").strip() and "," not in str(m.get("_adset"))
@@ -23925,12 +23975,12 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     float((m or {}).get("media_rev", 0) or 0) for m in rows["_media"]
                 ) + sum(float(m.get("media_rev", 0) or 0) for _, m in leftovers)
             if (label in _gc_raw_tab and seg == GC_SEG_ALL and item == GC_ITEM_ALL
-                    and detail_target == "전체" and manager_campaign == "전체"):
+                    and detail_target == GC_DETAIL_ALL and manager_campaign == GC_DETAIL_ALL):
                 _rt = _gc_raw_tab[label]
                 tot_media["impressions"] = _rt["impressions"]
                 tot_media["clicks"] = _rt["clicks"]
                 tot_media["cost"] = _rt["cost"]
-            elif (label != "TOTAL" and seg == GC_SEG_ALL and item == GC_ITEM_ALL
+            elif (not _multi and seg == GC_SEG_ALL and item == GC_ITEM_ALL
                   and float(tot_media.get("cost") or 0) <= 0):
                 # 소재 단위 실적이 없는 매체(카카오톡 플친 — 비즈월렛 충전액)는 채널 성과와 같은
                 # 광고비 표 값을 TOTAL에 넣는다(소재 줄엔 못 나눈다).
@@ -23942,8 +23992,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     tot_media["cost"] = _sp
             # 회원가입 TOTAL은 채널 성과와 같은 GA 채널 표 값으로(필터 없을 때, 매체가 1:1로 맞는 탭만).
             # 소재 GA 표는 차원이 많아 GA4가 일부를 (other)로 뭉쳐 몇 건씩 모자랐다.
-            if (seg == GC_SEG_ALL and item == GC_ITEM_ALL and detail_target == "전체"
-                    and manager_campaign == "전체" and label in _GC_TAB_MEDIA
+            if (seg == GC_SEG_ALL and item == GC_ITEM_ALL and detail_target == GC_DETAIL_ALL
+                    and manager_campaign == GC_DETAIL_ALL and label in _GC_TAB_MEDIA
                     and not (_gc_kdev and label == KAKAO_MOMENT_CHANNEL)):
                 try:
                     if "_cp_ga_for_gc" not in locals() or _cp_ga_for_gc is None:
@@ -23956,8 +24006,9 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 except Exception:
                     pass
             sum_html = _gc_row_html(tot_r, tot_media, "fv4-sum-row nosort", show_img=show_img)
-            export_sheets[label] = [_gc_row_record(tot_r, tot_media, is_total=True)] + recs
-            export_views[label] = view_lbl
+            if not _combo:      # 디바이스 TOTAL은 화면 전용 — 엑셀은 PC·MO 시트 그대로
+                export_sheets[label] = [_gc_row_record(tot_r, tot_media, is_total=True)] + recs
+                export_views[label] = view_lbl
 
             # 머리글에서 출처를 못 박는다 — 'GA 매출'이라고 적어두면 GA가 준 값으로
             # 읽혀서, 나중에 다른 리포트와 안 맞을 때 원인을 못 찾는다.
@@ -23974,7 +24025,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                          for i, h in enumerate(_head))
             # ON/OFF 직접 체크 — GFA만이 아니라 **모든 매체**. API로 받은 상태(메타·구글 등)는
             # 그대로 보여주고, 직접 바꾸면 그 값이 우선한다(판정·엑셀에도 반영).
-            _inline_onoff = (level == "소재" and label != "TOTAL" and bool(recs)
+            _inline_onoff = (level == "소재" and not _multi and bool(recs)
                              and len(recs) == len(body))
             if _inline_onoff:
                 body = [_gc_inline_onoff_row(h, i, recs[i]) for i, h in enumerate(body)]
@@ -24031,7 +24082,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 + (f'<span class="fv4-badge-dark">{view_lbl}</span>'
                    if view_lbl else
                    f'<span class="fv4-badge-dark">{level}별 · 전체</span>')
-                + f'<div class="fv4-card-title">{label} · {level}별 '
+                + f'<div class="fv4-card-title">{_lbl_name} · {level}별 '
                 f'{"매체 신고" if _media_basis else "GA"} 성과'
                 + (f' <span style="color:#6B5E3C;font-weight:700;">— {view_lbl}</span>'
                    if view_lbl else '')
@@ -24064,14 +24115,14 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                    + "".join(f'<button type="button" data-of="{k}" style="--c:{c}">'
                              + ('' if k == "" else '<i></i>')
                              + f'{t}<b data-ofn="{k}">-</b></button>'
-                             for k, t, c in (("", "전체", "#14181F"), ("on", "ON", "#2C7A3C"),
+                             for k, t, c in (("", "TOTAL", "#14181F"), ("on", "ON", "#2C7A3C"),
                                              ("off", "OFF", "#8A8A7C"), ("unk", "상태 미확인", "#C9A227")))
                    + '</div><div class="gc-jf-sep"></div>'
                    '<div class="gc-jf"><span class="gc-jf-l">판정별 보기<small>지금 ON인 소재</small></span>'
                    + "".join(f'<button type="button" data-jf="{k}" style="--c:{c}">'
                              + ('' if k == "all" else '<i></i>')
                              + f'{t}<b data-jfn="{k}">-</b></button>'
-                             for k, t, c in (("all", "전체", "#14181F"), ("keep", "유지", "#2C5AA0"),
+                             for k, t, c in (("all", "TOTAL", "#14181F"), ("keep", "유지", "#2C5AA0"),
                                              ("up", "증액", "#2C7A3C"), ("off", "OFF 권장", "#C0273A")))
                    + '</div></div>' if level == "소재" else '')
                 + '<div class="gc-table-scroll">'
@@ -24262,9 +24313,9 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             if cmt:
                 st.markdown(cmt, unsafe_allow_html=True)
             # 코멘트 바로 밑 — 채널 성과와 다르면 얼마나·왜 다른지 (접혀 있음)
-            if (not _media_basis and label != "TOTAL" and seg == GC_SEG_ALL
-                    and item == GC_ITEM_ALL and detail_target == "전체"
-                    and manager_campaign == "전체"):
+            if (not _media_basis and not _multi and seg == GC_SEG_ALL
+                    and item == GC_ITEM_ALL and detail_target == GC_DETAIL_ALL
+                    and manager_campaign == GC_DETAIL_ALL):
                 _gap_panel(label, tot_rev, tot_conv)
             if _inline_onoff:
                 _gc_status_table(card, recs, label, min(14000, 288 + row_h * len(body)), ti)
@@ -24289,7 +24340,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     ad_creative is not None and not ad_creative.empty and recs):
                 _render_meta_refetch_button(label, start, end, ad_creative,
                                             key=f"gc_meta_refetch_top_{ti}")
-            if level == "소재" and label != "TOTAL" and ad_creative is not None and not ad_creative.empty and recs:
+            if level == "소재" and not _multi and ad_creative is not None and not ad_creative.empty and recs:
                 with st.expander("🔍 매체 관리자와 숫자가 다를 때 — 소재 원본(날짜·캠페인별) 보기"):
                     # 메타 '소재 다시 받기'는 여기 하나만 둔다(탭 맨 위에 같은 버튼이 또 있었다)
                     _render_meta_refetch_button(label, start, end, ad_creative,
@@ -24409,7 +24460,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
         _c1, _c2 = st.columns([1.3, 2.7])
         _n_rows = sum(len(v) for v in export_sheets.values())
         _n_imgs = sum(1 for v in export_sheets.values() for r in v if r.get("_img"))
-        _clicked = _c1.button(f"📗 엑셀로 내보내기 ({len(tab_labels)}개 탭 전체)",
+        _clicked = _c1.button(f"📗 엑셀로 내보내기 ({len([t for t in tab_labels if t not in _gc_dev_combo])}개 탭 전체)",
                               key="gc_xlsx_make", use_container_width=True)
         if _clicked and _full_pending is None:
             # 화면에는 고른 매체 하나만 그려서, 엑셀은 필터를 풀고 **전체 매체**를 한 번 더 계산해 만든다
