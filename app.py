@@ -15087,10 +15087,9 @@ def _cp_range_for(name, today=None):
     if name == "오늘":
         return today, today
     if name == "이번 달":
-        if today.day == 1:
-            # 1일엔 '이번 달'에 끝난 날이 아직 없다 — 지난달 전체를 보여준다.
-            f = today.replace(day=1); e = f - timedelta(days=1); return e.replace(day=1), e
-        return today.replace(day=1), today - timedelta(days=1)
+        # 1일 ~ 오늘(2026-12-08 요청: '이번 달'이면 12-1 ~ 12-8). 오늘 GA는 GA4에서 바로 받아 붙고,
+        # 매체 광고비는 동기화된 날(보통 어제)까지만 있어 오늘 ROAS는 참고용이다(화면에 안내).
+        return today.replace(day=1), today
     if name == "어제":
         e = today - timedelta(days=1); return e, e
     if name == "최근 7일":
@@ -15176,7 +15175,10 @@ def _cp_period_bar(prefix: str, src_label: str):
         # '직접 지정'으로 바꿀 때는 보던 날짜를 그대로 둔다.
         _sk, _ek, _gk = f"{prefix}_s_v3", f"{prefix}_e_v3", f"{prefix}_sig_v3"
         _sig = (preset, d0, d1)
-        if st.session_state.get(_gk) != _sig:
+        # 다른 화면에 다녀오면 Streamlit이 안 그려진 날짜 칸 값을 지워버린다 — 그러면 서명은 그대로라
+        # 다시 채우지 않고 칸이 기본값(오늘)으로 떠서 '이번 달'인데 12-08 ~ 12-08로 보였다(2026-12-08).
+        # 칸 값이 없으면 서명과 상관없이 프리셋 기간으로 다시 채운다.
+        if st.session_state.get(_gk) != _sig or _sk not in st.session_state or _ek not in st.session_state:
             _prev = st.session_state.get(_gk)
             if not (preset == "직접 지정" and _prev and _sk in st.session_state):
                 st.session_state[_sk], st.session_state[_ek] = d0, d1
