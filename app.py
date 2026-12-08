@@ -18079,9 +18079,11 @@ def _gc_is_bf(c) -> bool:
 
 
 def _gc_is_wf(c) -> bool:
-    """윈터페스티벌(2026-12 행사) 캠페인·광고그룹 — 블프처럼 품목으로 따로 묶는다(2026-12-08 요청)."""
+    """윈터페스티벌(2026-12 행사) 캠페인·광고그룹 — 블프처럼 품목으로 따로 묶는다(2026-12-08 요청).
+    GFA 외부몰은 캠페인이 '데일리' 하나라 광고그룹 이름(패션관심타겟_윈터1)으로 가른다."""
     low = str(c or "").lower().replace(" ", "")
-    return any(w in low for w in ("윈터페스티벌", "윈터페스타", "winterfest"))
+    return any(w in low for w in ("윈터페스티벌", "윈터페스타", "winterfest")) or \
+        bool(re.search(r"(^|_)윈터\d*($|_)", low))
 
 
 # 블랙프라이데이 소재 코드 — 매체 공통으로 '261109_트렌치코트'처럼 이 날짜로 시작한다(2026-11-10 확인:
@@ -20144,6 +20146,8 @@ def _gc_live_status(tab, r, m, manual):
     camps = [camp] if camp else [str(c) for c in (m.get("campaigns") or [])]
     toks = {_gc_tgt_norm(t) for c in camps for t in re.split(r"[_\s]+", str(c)) if t}
     sets_ = {_gc_tgt_norm(a) for a in str(m.get("_adset") or "").split(",") if a.strip()}
+    # 광고그룹 이름 조각도 키워드로 받는다(외부몰 '윈터1' → 패션관심타겟_윈터1·방문자180일_윈터1)
+    sets_ |= {_gc_tgt_norm(t) for a in list(sets_) for t in re.split(r"[_\s]+", a) if t}
     tgt = str((r.get("target") if hasattr(r, "get") else "") or "").strip()
     if tgt and tgt not in ("(미설정)", "(규칙 외)", "(타겟팅 없음)"):
         sets_.add(_gc_tgt_norm(tgt))
@@ -23199,7 +23203,10 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                             _ki = _gc_item_of_campaign(_kw)
                             if _ki is None and _kw in ("셔츠",):
                                 _ki = GC_ITEM_INNER
-                            _li.add(_ki if _ki else (GC_ITEM_DAILY if label in (GFA_PC_EXT, GFA_MO_EXT) else None))
+                            if label in (GFA_PC_EXT, GFA_MO_EXT):
+                                _ki = (GC_ITEM_BF if _gc_is_bf(_kw) else GC_ITEM_WF if _gc_is_wf(_kw)
+                                       else GC_ITEM_DAILY)
+                            _li.add(_ki)
                         _off = _it not in _li and None not in _li
                 elif _it in (GC_ITEM_EVENT, GC_ITEM_AB, GC_ITEM_BF, GC_ITEM_WF):
                     _off = _it not in _on_items
@@ -23404,9 +23411,9 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             # 예전 담당자 확인 고정값(11/10 'PC는 블프만', 10/19 '쇼핑관심타겟·방문자180일만')은
             # 목록이 없을 때만 쓴다(2026-12-08).
             _gfa_live_lab = {}
-            if label in (GFA_PC_OWN, GFA_MO_OWN) or _combo:
+            if label in (GFA_PC_OWN, GFA_MO_OWN, GFA_PC_EXT, GFA_MO_EXT) or _combo:
                 def _gl_add(_tab, _lab, _st):
-                    if _st is None or _tab not in (GFA_PC_OWN, GFA_MO_OWN):
+                    if _st is None or _tab not in (GFA_PC_OWN, GFA_MO_OWN, GFA_PC_EXT, GFA_MO_EXT):
                         return
                     _kk = (_tab, re.sub(r"\s*-\s*OFF$", "", str(_lab)))
                     _gfa_live_lab[_kk] = _gfa_live_lab.get(_kk, False) or bool(_st[1])
@@ -23425,7 +23432,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     # 디바이스 TOTAL — 같은 그룹 이름이 PC에선 꺼지고 MO에선 켜질 수 있어 묶음으로
                     # 정하지 않는다. 켜짐/꺼짐은 _gfa_fix가 줄마다 그 줄의 기기 탭 규칙으로 붙인다.
                     return None
-                if label in (GFA_PC_OWN, GFA_MO_OWN) and (_manual_status or {}).get(("__live__", label)):
+                if label in (GFA_PC_OWN, GFA_MO_OWN, GFA_PC_EXT, GFA_MO_EXT) \
+                        and (_manual_status or {}).get(("__live__", label)):
                     return None                          # 라이브 목록 기준 — _gfa_fix가 줄마다 정한다
                 if label == GFA_PC_OWN:
                     # 2026-11-10 관리자 화면: PC 자사몰은 블랙프라이데이_PC만 켜짐
@@ -23491,7 +23499,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 # 묶음 판정이 꼬여 수트 '쇼핑관심타겟_이전'이 OFF 없이 남았다).
                 # 디바이스 TOTAL에서는 _sub(그 줄의 실제 기기 탭)로 판정한다.
                 label = _sub if (_combo and _sub) else _gfa_fix_label
-                if label not in (GFA_PC_OWN, GFA_MO_OWN):
+                if label not in (GFA_PC_OWN, GFA_MO_OWN) and not (
+                        label in (GFA_PC_EXT, GFA_MO_EXT) and (_manual_status or {}).get(("__live__", label))):
                     return _l
                 _c = str(_camp or "").split(" · ")[0]
                 if (_manual_status or {}).get(("__live__", label)):
