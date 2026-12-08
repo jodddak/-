@@ -23318,12 +23318,34 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     _lab_camps.setdefault(_raw_left_label(_v0, _k0), set()).add(
                         str(_v0.get("campaign") or "").split(" · ")[0])
             _GFA_ON = {"쇼핑관심타겟", "방문자180일"}
+            # GFA 자사몰은 '라이브 소재 목록'이 있으면 그걸로 그룹 켜짐을 정한다 — 그룹 안에 목록상
+            # 켜진 소재가 하나라도 있으면 ON, 없으면 OFF(윈터페스티벌 _윈터1~3처럼 새 그룹도 맞게).
+            # 예전 담당자 확인 고정값(11/10 'PC는 블프만', 10/19 '쇼핑관심타겟·방문자180일만')은
+            # 목록이 없을 때만 쓴다(2026-12-08).
+            _gfa_live_lab = {}
+            if label in (GFA_PC_OWN, GFA_MO_OWN) or _combo:
+                def _gl_add(_tab, _lab, _st):
+                    if _st is None or _tab not in (GFA_PC_OWN, GFA_MO_OWN):
+                        return
+                    _kk = (_tab, re.sub(r"\s*-\s*OFF$", "", str(_lab)))
+                    _gfa_live_lab[_kk] = _gfa_live_lab.get(_kk, False) or bool(_st[1])
+                for _, _r0 in _detail_pool_rows.iterrows():
+                    _t0 = str(_r0.get("channel") or label)
+                    if (_manual_status or {}).get(("__live__", _t0)):
+                        _m0 = _r0.get("_media") if isinstance(_r0.get("_media"), dict) else {}
+                        _gl_add(_t0, _raw_row_label(_r0), _gc_live_status(_t0, _r0, _m0, _manual_status))
+                for _k0, _v0 in _left_all:
+                    _t0 = _k0[0] if _k0 else label
+                    if (_manual_status or {}).get(("__live__", _t0)):
+                        _gl_add(_t0, _raw_left_label(_v0, _k0), _gc_live_status(_t0, {}, _v0, _manual_status))
 
             def _ads_state(lab):
                 if _combo:
                     # 디바이스 TOTAL — 같은 그룹 이름이 PC에선 꺼지고 MO에선 켜질 수 있어 묶음으로
                     # 정하지 않는다. 켜짐/꺼짐은 _gfa_fix가 줄마다 그 줄의 기기 탭 규칙으로 붙인다.
                     return None
+                if label in (GFA_PC_OWN, GFA_MO_OWN) and (_manual_status or {}).get(("__live__", label)):
+                    return None                          # 라이브 목록 기준 — _gfa_fix가 줄마다 정한다
                 if label == GFA_PC_OWN:
                     # 2026-11-10 관리자 화면: PC 자사몰은 블랙프라이데이_PC만 켜짐
                     return _gc_is_bf(lab) or any(_gc_is_bf(c) for c in _lab_camps.get(lab, set()))
@@ -23386,6 +23408,14 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 if label not in (GFA_PC_OWN, GFA_MO_OWN):
                     return _l
                 _c = str(_camp or "").split(" · ")[0]
+                if (_manual_status or {}).get(("__live__", label)):
+                    _b = re.sub(r"\s*-\s*OFF$", "", str(_l))
+                    if _b in ("그룹 미확인", "캠페인 미확인"):
+                        return _l
+                    _st = _gfa_live_lab.get((label, _b))
+                    if _st is None:
+                        return _l
+                    return _b if _st else _b + " - OFF"
                 if label == GFA_PC_OWN:
                     _b = re.sub(r"\s*-\s*OFF$", "", str(_l))
                     if _b in ("그룹 미확인", "캠페인 미확인"):
