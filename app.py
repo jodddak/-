@@ -23466,7 +23466,12 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     if _gc_tgt_norm(a.get("adset")) == bn:
                         pool.append(a)
                 if not pool:
-                    return None
+                    # 광고 목록(API)이 있는 매체인데 그 이름의 광고세트가 아예 없다 = 지금 관리자에 없는
+                    # 그룹이다(옛 광고 링크로 들어온 GA 방문만 남은 줄 — 메타 베스트 '의류관심타겟_네이비',
+                    # 2026-12-08). 켜진 그룹처럼 보이지 않게 OFF로 둔다.
+                    if base.strip() in ("그룹 미확인", "캠페인 미확인", "") or not bn:
+                        return None
+                    return False
                 return any(a.get("on") for a in pool)
 
             for _x in list(_all_raw_labels) + list(set(_off_alias.values())):
