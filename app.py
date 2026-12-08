@@ -19437,6 +19437,43 @@ def _gc_status_fetch_now() -> tuple:
     return ss, se, (datetime.utcnow() + timedelta(hours=9)).strftime("%m/%d %H:%M")
 
 
+@st.cache_resource(show_spinner=False)
+def _meta_status_holder() -> dict:
+    return {"data": None, "at": 0.0, "running": False, "lock": _gs_threading.Lock()}
+
+
+def _meta_status_fresh(force: bool = False) -> tuple:
+    """메타 상태 — 화면을 기다리게 하지 않는다. 1분 지나면 **뒤에서** 새로 받고(다음 화면부터),
+    10분 넘게 지났거나 처음이면 그때만 기다렸다 받는다. 예전엔 1분마다 화면을 열 때 메타 광고
+    목록 전체를 받느라 매번 8~10초씩 멈췄다(2026-12-08 '계속 느려')."""
+    h = _meta_status_holder()
+    age = time.time() - h["at"]
+    if force or h["data"] is None or age > 600:
+        _fetch_meta_ad_status.clear()
+        d = _fetch_meta_ad_status()
+        with h["lock"]:
+            h["data"], h["at"] = d, time.time()
+        return d
+    if age > 60:
+        with h["lock"]:
+            go = not h["running"]
+            if go:
+                h["running"] = True
+        if go:
+            def _bg():
+                try:
+                    _fetch_meta_ad_status.clear()
+                    d2 = _fetch_meta_ad_status()
+                    with h["lock"]:
+                        h["data"], h["at"] = d2, time.time()
+                except Exception:
+                    pass
+                finally:
+                    h["running"] = False
+            _gs_threading.Thread(target=_bg, daemon=True).start()
+    return h["data"]
+
+
 def _gc_status_meta_overlay(data: tuple) -> tuple:
     """보관해 둔 전체 상태 위에 방금 받은 메타(1분 캐시)·GFA(2분 캐시) 상태를 덮어쓴다.
     담당자가 광고 관리자에서 끄고 켠 게 대시보드에 바로 보이게."""
@@ -19446,7 +19483,7 @@ def _gc_status_meta_overlay(data: tuple) -> tuple:
         return data
     ss2, se2, stamp = dict(ss or {}), list(se or []), []
     for _nm, _fn, _tabs_fn, _pfx in (
-            ("메타", _fetch_meta_ad_status, lambda: {_gc_channel(ch) for ch, _a in _meta_accounts()}, "메타("),
+            ("메타", _meta_status_fresh, lambda: {_gc_channel(ch) for ch, _a in _meta_accounts()}, "메타("),
             ("GFA", _fetch_gfa_ad_status, lambda: set(GFA_STATUS_TABS), "GFA")):
         try:
             m_out, m_errs = _fn()
@@ -19468,6 +19505,11 @@ def _gc_status_meta_overlay(data: tuple) -> tuple:
 
 
 def _gc_status_get(force: bool = False) -> tuple:
+    if force:
+        try:
+            _meta_status_fresh(force=True)
+        except Exception:
+            pass
     return _gc_status_meta_overlay(_gc_status_get_raw(force))
 
 
