@@ -18387,22 +18387,37 @@ def _gc_current_google_campaign_names(ad_creative, ga_rows, status_snapshot):
         _ck = _creative_image_key(cr)
         ws = {w for k, w in _cre_word.items() if k and _ck and (k == _ck or k in _ck or _ck in k)}
         return next(iter(ws)) if len(ws) == 1 else cr
+    # 줄마다 _map_old를 부르면 같은 (캠페인, 소재) 조합을 수천 번 다시 계산해 4초 넘게 걸렸다
+    # (2026-12-08 '계속 느려') — 조합별로 한 번만 계산해 한꺼번에 바꾼다. 결과는 같다.
     if source is not None and not source.empty and "campaign" in source.columns:
         _gm = _umap(source["channel"], _gc_channel).eq("구글")
-        for idx in source.index[_gm]:
-            new = _map_old(source.at[idx, "campaign"], source.at[idx, "creative"])
-            if new:
-                source.at[idx, "campaign"] = new
+        if _gm.any():
+            _sub = source.loc[_gm, ["campaign", "creative"]]
+            _memo = {}
+            _new = []
+            for c, cr in zip(_sub["campaign"].tolist(), _sub["creative"].tolist()):
+                k = (c, cr)
+                if k not in _memo:
+                    _memo[k] = _map_old(c, cr)
+                _new.append(_memo[k] or c)
+            source.loc[_gm, "campaign"] = _new
     if ga_rows is not None and not ga_rows.empty and "_gc_ch" in ga_rows.columns:
         ga_rows = ga_rows.copy()
-        for idx in ga_rows.index[ga_rows["_gc_ch"].eq("구글")]:
-            _gcr = str(ga_rows.at[idx, "creative"] if "creative" in ga_rows.columns else "")
-            _gcr2 = next((_cre_word[k] for k in _cre_word if k and k in _creative_image_key(_gcr)), _gcr) \
-                if not _gc_item_of_text(_gcr) else _gcr
-            new = _map_old(ga_rows.at[idx, "campaign"], _gcr) or \
-                _gc_google_split_old_campaign(ga_rows.at[idx, "campaign"], _gcr2, _cur)
-            if new:
-                ga_rows.at[idx, "campaign"] = new
+        _gg = ga_rows["_gc_ch"].eq("구글")
+        if _gg.any():
+            _crs = (ga_rows.loc[_gg, "creative"].tolist() if "creative" in ga_rows.columns
+                    else [""] * int(_gg.sum()))
+            _memo = {}
+            _new = []
+            for c, cr in zip(ga_rows.loc[_gg, "campaign"].tolist(), _crs):
+                k = (c, cr)
+                if k not in _memo:
+                    _gcr = str(cr if cr is not None else "")
+                    _gcr2 = next((_cre_word[w] for w in _cre_word if w and w in _creative_image_key(_gcr)), _gcr) \
+                        if not _gc_item_of_text(_gcr) else _gcr
+                    _memo[k] = _map_old(c, _gcr) or _gc_google_split_old_campaign(c, _gcr2, _cur)
+                _new.append(_memo[k] or c)
+            ga_rows.loc[_gg, "campaign"] = _new
     return source, ga_rows
 
 
