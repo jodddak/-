@@ -19456,7 +19456,7 @@ def _gc_status_get(force: bool = False) -> tuple:
     return _gc_status_meta_overlay(_gc_status_get_raw(force))
 
 
-GC_STATUS_SYNC_SEC = 600
+GC_STATUS_SYNC_SEC = 1800
 
 
 def _gc_status_get_raw(force: bool = False) -> tuple:
@@ -19757,244 +19757,268 @@ def fetch_creative_status() -> tuple:
     import requests
     out, errs = {}, []
 
-    _m_out, _m_errs = _fetch_meta_ad_status()
-    out.update(_m_out)
-    errs.extend(_m_errs)
-    try:
+    def _sec_google(out, errs):
+        # ── 구글 P-MAX ──
+        g = _secrets_section("google_ads")
+        need = ["developer_token", "client_id", "client_secret", "refresh_token", "customer_id"]
+        if g and all(g.get(k) for k in need):
+            try:
+                tok = requests.post(
+                    "https://oauth2.googleapis.com/token",
+                    data={"client_id": g["client_id"], "client_secret": g["client_secret"],
+                          "refresh_token": g["refresh_token"], "grant_type": "refresh_token"},
+                    timeout=60).json()
+                cid = str(g["customer_id"]).replace("-", "").strip()
+                headers = {"Authorization": f"Bearer {tok.get('access_token', '')}",
+                           "developer-token": str(g["developer_token"]).strip(),
+                           "Content-Type": "application/json"}
+                if g.get("login_customer_id"):
+                    headers["login-customer-id"] = str(g["login_customer_id"]).replace("-", "").strip()
+                query = ("SELECT asset_group.name, asset_group.status, campaign.id, campaign.name, campaign.status "
+                         "FROM asset_group WHERE asset_group.status != 'REMOVED' "
+                         "AND campaign.status != 'REMOVED'")
+                vers = ([str(g["api_version"]).strip()] if g.get("api_version") else []) + [
+                    f"v{n}" for n in range(GOOGLE_ADS_VER_MAX, GOOGLE_ADS_VER_MIN - 1, -1)]
+                tab = _gc_channel("구글")
+                for v in vers:
+                    r = requests.post(
+                        f"https://googleads.googleapis.com/{v}/customers/{cid}/googleAds:searchStream",
+                        headers=headers, json={"query": query}, timeout=90)
+                    if r.status_code == 404:
+                        continue
+                    if r.status_code >= 400:
+                        errs.append(f"구글: {r.text[:120]}")
+                        break
+                    for batch in (r.json() or []):
+                        for res in batch.get("results", []):
+                            camp = res.get("campaign") or {}
+                            if _google_campaign_excluded(camp.get("name")):
+                                continue
+                            if camp.get("id") and camp.get("name"):
+                                out.setdefault(("__campaign_names__", tab), {})[str(camp["id"])] = str(camp["name"])
+                            ag = res.get("assetGroup") or {}
+                            nm = _creative_image_key(str(ag.get("name") or "").strip())
+                            if not nm:
+                                continue
+                            on = (ag.get("status") == "ENABLED" and camp.get("status") == "ENABLED")
+                            out.setdefault((tab, nm), []).append((str(camp.get("name") or ""), on))
+                            # 켜진 애셋 그룹 목록 — 오늘 만든 그룹처럼 아직 실적이 없어도 소재별 성과에
+                            # 0으로 한 줄 띄운다(__ads__에 넣으면 구글 ON/OFF 판정 경로가 바뀌어 따로 둔다).
+                            if on:
+                                out.setdefault(("__zero_ads__", tab), []).append(dict(
+                                    ch="구글", name=str(ag.get("name") or "").strip(), adset="", on=True,
+                                    campaign=str(camp.get("name") or ""), created_time=None))
+                    break
+            except Exception as e:
+                errs.append(f"구글: {str(e)[:120]}")
+
+    def _sec_criteo(out, errs):
+        # ── 크리테오 ── 광고(Ad) 자체엔 ON/OFF가 없고 광고세트(Adset)에 있다.
+        # 그래서 ① 리포트로 '광고 → 광고세트' 짝을 받고 ② 광고세트 상태를 붙인다.
+        # 크리테오 API 버전마다 이름이 조금씩 달라 실패하면 조용히 '최근 집행일 추정'으로 물러난다.
+        c = _secrets_section("criteo")
+        if c and c.get("client_id") and c.get("client_secret"):
+            try:
+                token = _criteo_token(c)
+                tab = _gc_channel("크리테오")
+                end_d = kst_today() - timedelta(days=1)
+                vers = ([str(c["api_version"]).strip()] if c.get("api_version") else []) + \
+                    CRITEO_VERSION_CANDIDATES
+                ad2set, sets, _rep, ad_stat, set_names = {}, {}, [], {}, {}
+                _crit_ver, _crit_adv = None, ""
+                for v in vers:
+                    adv = str(c.get("advertiser_id", "") or "").strip() or _criteo_advertiser_ids(token, v)
+                    if not adv:
+                        continue
+                    r = _criteo_post(f"/{v}/statistics/report", token, {
+                        "advertiserIds": adv, "dimensions": ["AdId", "Ad", "AdsetId", "Adset", "Campaign"],
+                        "metrics": ["Displays"], "currency": "KRW",
+                        "startDate": str(end_d - timedelta(days=45)), "endDate": str(end_d),
+                        "format": "json"})
+                    if r is None or r.status_code == 404:
+                        continue
+                    if r.status_code >= 400:
+                        errs.append(f"크리테오(광고-광고세트): {r.text[:100]}")
+                        break
+                    _crit_ver, _crit_adv = v, adv
+                    p = r.json()
+                    _rep = []
+                    for row in (p.get("Rows") or p.get("rows") or []) if isinstance(p, dict) else []:
+                        _an = str(row.get("Ad") or "").strip()
+                        nm = _creative_image_key(_an)
+                        if nm and _an.lower() != "unknown":
+                            ad2set.setdefault(nm, set()).add(
+                                (str(row.get("AdsetId") or ""), str(row.get("Adset") or "")))
+                            _rep.append((_an, nm, str(row.get("AdId") or ""), str(row.get("AdsetId") or ""),
+                                         str(row.get("Adset") or ""), str(row.get("Campaign") or "")))
+                    import requests as _rq
+                    # 광고(Ad) 하나하나의 집행 상태 — ads 목록의 adDeliveryStatus(진단으로 확인한 키).
+                    # 광고세트가 켜져 있어도 광고를 따로 꺼둘 수 있어서, 둘 다 켜져야 ON으로 본다.
+                    ad_stat = {}
+                    try:
+                        ad_stat = _criteo_ad_statuses(token, v, adv,
+                                                      [x[2] for x in _rep if x[2] and x[2] != "-1"])
+                    except Exception as _e:
+                        errs.append(f"크리테오(광고 상태): {str(_e)[:80]}")
+                    out[("__criteo_ad_status_values__", tab)] = sorted(
+                        {s for s, _ in ad_stat.values()}) if ad_stat else []
+                    rs = _rq.post(f"{CRITEO_BASE}/{v}/marketing-solutions/ad-sets/search",
+                                  headers={"Authorization": f"Bearer {token}",
+                                           "Content-Type": "application/json"},
+                                  json={"filters": {"advertiserIds": [x.strip() for x in adv.split(",")]}},
+                                  timeout=60)
+                    if rs.status_code < 400:
+                        for it in (rs.json() or {}).get("data", []):
+                            at = it.get("attributes") or {}
+                            sch = at.get("schedule") or {}
+                            act = str(sch.get("activationStatus") or "").lower()
+                            dlv = str(sch.get("deliveryStatus") or "").lower()
+                            on = (act == "on") and dlv not in ("archived", "inactive", "draft", "ended")
+                            sets[str(it.get("id"))] = on
+                            sets["name:" + str(at.get("name") or "")] = on
+                            set_names[str(it.get("id"))] = str(at.get("name") or "")
+                    else:
+                        errs.append(f"크리테오(광고세트 상태): {rs.status_code}")
+                    break
+                def _ad_on(aid):
+                    s, e = ad_stat.get(aid, ("", None))
+                    s = str(s or "").strip().lower().replace("_", "").replace(" ", "")
+                    if s in ("live", "active", "running", "on", "delivering", "eligible"):
+                        on_ = True
+                    elif s in ("paused", "inactive", "off", "archived", "ended", "notlive",
+                               "draft", "stopped", "deleted", "notdelivering", "expired"):
+                        on_ = False
+                    else:
+                        on_ = None            # 모르는 값이면 광고세트 상태만 본다
+                    try:
+                        if e and pd.to_datetime(e, utc=True).date() < kst_today():
+                            on_ = False       # 종료일이 지난 광고
+                    except Exception:
+                        pass
+                    return on_
+                _seen = set()
+                for _an, nm, aid, sid, sname, camp in _rep:
+                    s_on = sets.get(sid, sets.get("name:" + sname))
+                    a_on = _ad_on(aid)
+                    on = (bool(s_on) and a_on is not False) if s_on is not None else a_on
+                    if on is None:
+                        continue
+                    out.setdefault((tab, nm), []).append((sname, on))
+                    if (aid, sid) in _seen:
+                        continue
+                    _seen.add((aid, sid))
+                    out.setdefault(("__ads__", tab), []).append(dict(
+                        ch="크리테오", name=_an, adset=sname, on=on, campaign=camp or sname,
+                        created_time=None))
+                # 리포트는 노출이 1번이라도 난 광고만 준다 — 어제 올린 배너가 아직 노출 0이면 목록에서
+                # 빠진다(2026-11-11 요청: 올린 소재는 노출 0이라도 표에 보여야 한다). 광고 목록 API에서
+                # 리포트에 없는 켜진 광고를 더 붙인다.
+                if _crit_ver and _crit_adv:
+                    try:
+                        _seen_ads = {a for a, _ in _seen}
+                        _set_camp = {sid: camp for _an, nm, aid, sid, sname, camp in _rep if sid}
+                        for ad in _criteo_list_ads(token, _crit_ver, _crit_adv):
+                            aid = str(ad.get("id") or "")
+                            if not aid or aid in _seen_ads:
+                                continue
+                            _an = str(ad.get("name") or "").strip()
+                            nm = _creative_image_key(_an)
+                            if not nm:
+                                continue
+                            sid = str(ad.get("adSetId") or "")
+                            sname = set_names.get(sid, "")
+                            s_on = sets.get(sid)
+                            a_st = str(ad.get("status") or "").strip().lower().replace("_", "")
+                            a_on = None if not a_st else a_st in (
+                                "live", "active", "running", "on", "delivering", "eligible")
+                            try:
+                                if ad.get("endDate") and pd.to_datetime(ad["endDate"], utc=True).date() < kst_today():
+                                    a_on = False
+                            except Exception:
+                                pass
+                            on = (bool(s_on) and a_on is not False) if s_on is not None else bool(a_on)
+                            if not on:
+                                continue      # 꺼진 옛 광고는 늘리지 않는다
+                            out.setdefault((tab, nm), []).append((sname, on))
+                            out.setdefault(("__ads__", tab), []).append(dict(
+                                ch="크리테오", name=_an, adset=sname, on=on,
+                                campaign=_set_camp.get(sid) or sname,
+                                created_time=ad.get("startDate")))
+                    except Exception as _e:
+                        errs.append(f"크리테오(광고 목록): {str(_e)[:100]}")
+            except Exception as e:
+                errs.append(f"크리테오: {str(e)[:120]}")
+
+    def _sec_kakao(out, errs):
+        # ── 카카오모먼트 ── 캠페인·광고그룹·소재가 모두 ON인 소재만 켜진 것으로 본다(config).
+        # 보고서는 노출이 난 소재만 주므로, 목록에서 켜진 소재를 받아야 막 올린 노출 0 소재도 보인다.
+        _kcfg = _secrets_section("kakao_moment")
+        if _kcfg and _kcfg.get("ad_account_id"):
+            try:
+                import requests as _rqk
+                tab = _gc_channel(KAKAO_MOMENT_CHANNEL)
+                _ks = _rqk.Session()
+                _ks.headers.update({"Authorization": f"Bearer {_kakao_access_token(_kcfg)}",
+                                    "adAccountId": str(_kcfg["ad_account_id"]).strip()})
+
+                def _k_on(x):
+                    return str(x.get("config") or "").upper() == "ON"
+                for cp in _kakao_list(_ks, "campaigns"):
+                    if cp.get("id") is None:
+                        continue
+                    cname = str(cp.get("name") or "")
+                    time.sleep(0.3)
+                    for ag in _kakao_list(_ks, "adGroups", {"campaignId": cp["id"]}):
+                        if ag.get("id") is None:
+                            continue
+                        gname = str(ag.get("name") or "")
+                        time.sleep(0.3)
+                        for cr in _kakao_list(_ks, "creatives", {"adGroupId": ag["id"]}):
+                            _an = str(cr.get("name") or "").strip()
+                            nm = _creative_image_key(_an)
+                            if not nm or str(cr.get("config") or "").upper() == "DEL":
+                                continue
+                            on = _k_on(cp) and _k_on(ag) and _k_on(cr)
+                            _why = ("캠페인 OFF" if not _k_on(cp) else "광고그룹 OFF" if not _k_on(ag)
+                                    else "소재 OFF" if not _k_on(cr) else "캠페인·그룹·소재 ON")
+                            out.setdefault((tab, nm), []).append((gname, on))
+                            out.setdefault(("__ads__", tab), []).append(dict(
+                                ch=KAKAO_MOMENT_CHANNEL, name=_an, adset=gname, on=on, campaign=cname, why=_why,
+                                created_time=cr.get("createdDate") or cr.get("createdAt")
+                                or cr.get("created_time")))
+            except Exception as e:
+                errs.append(f"카카오모먼트: {str(e)[:120]}")
+
+    # 매체별 조회를 **동시에** 돌린다 — 예전엔 메타→GFA→구글→크리테오→카카오를 차례로 불러
+    # 10~25초씩 걸렸다(2026-12-08 '계속 느려'). 이제 가장 느린 매체 하나만큼만 걸린다.
+    def _sec_meta(out, errs):
+        _m_out, _m_errs = _fetch_meta_ad_status()
+        out.update(_m_out)
+        errs.extend(_m_errs)
+
+    def _sec_gfa(out, errs):
         _g_out, _g_errs = _fetch_gfa_ad_status()
         out.update(_g_out)
         errs.extend(_g_errs)
-    except Exception as _ge:
-        errs.append(f"GFA 상태: {str(_ge)[:120]}")
 
-    # ── 구글 P-MAX ──
-    g = _secrets_section("google_ads")
-    need = ["developer_token", "client_id", "client_secret", "refresh_token", "customer_id"]
-    if g and all(g.get(k) for k in need):
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+
+    def _run(fn):
+        o, e = {}, []
         try:
-            tok = requests.post(
-                "https://oauth2.googleapis.com/token",
-                data={"client_id": g["client_id"], "client_secret": g["client_secret"],
-                      "refresh_token": g["refresh_token"], "grant_type": "refresh_token"},
-                timeout=60).json()
-            cid = str(g["customer_id"]).replace("-", "").strip()
-            headers = {"Authorization": f"Bearer {tok.get('access_token', '')}",
-                       "developer-token": str(g["developer_token"]).strip(),
-                       "Content-Type": "application/json"}
-            if g.get("login_customer_id"):
-                headers["login-customer-id"] = str(g["login_customer_id"]).replace("-", "").strip()
-            query = ("SELECT asset_group.name, asset_group.status, campaign.id, campaign.name, campaign.status "
-                     "FROM asset_group WHERE asset_group.status != 'REMOVED' "
-                     "AND campaign.status != 'REMOVED'")
-            vers = ([str(g["api_version"]).strip()] if g.get("api_version") else []) + [
-                f"v{n}" for n in range(GOOGLE_ADS_VER_MAX, GOOGLE_ADS_VER_MIN - 1, -1)]
-            tab = _gc_channel("구글")
-            for v in vers:
-                r = requests.post(
-                    f"https://googleads.googleapis.com/{v}/customers/{cid}/googleAds:searchStream",
-                    headers=headers, json={"query": query}, timeout=90)
-                if r.status_code == 404:
-                    continue
-                if r.status_code >= 400:
-                    errs.append(f"구글: {r.text[:120]}")
-                    break
-                for batch in (r.json() or []):
-                    for res in batch.get("results", []):
-                        camp = res.get("campaign") or {}
-                        if _google_campaign_excluded(camp.get("name")):
-                            continue
-                        if camp.get("id") and camp.get("name"):
-                            out.setdefault(("__campaign_names__", tab), {})[str(camp["id"])] = str(camp["name"])
-                        ag = res.get("assetGroup") or {}
-                        nm = _creative_image_key(str(ag.get("name") or "").strip())
-                        if not nm:
-                            continue
-                        on = (ag.get("status") == "ENABLED" and camp.get("status") == "ENABLED")
-                        out.setdefault((tab, nm), []).append((str(camp.get("name") or ""), on))
-                        # 켜진 애셋 그룹 목록 — 오늘 만든 그룹처럼 아직 실적이 없어도 소재별 성과에
-                        # 0으로 한 줄 띄운다(__ads__에 넣으면 구글 ON/OFF 판정 경로가 바뀌어 따로 둔다).
-                        if on:
-                            out.setdefault(("__zero_ads__", tab), []).append(dict(
-                                ch="구글", name=str(ag.get("name") or "").strip(), adset="", on=True,
-                                campaign=str(camp.get("name") or ""), created_time=None))
-                break
-        except Exception as e:
-            errs.append(f"구글: {str(e)[:120]}")
-
-    # ── 크리테오 ── 광고(Ad) 자체엔 ON/OFF가 없고 광고세트(Adset)에 있다.
-    # 그래서 ① 리포트로 '광고 → 광고세트' 짝을 받고 ② 광고세트 상태를 붙인다.
-    # 크리테오 API 버전마다 이름이 조금씩 달라 실패하면 조용히 '최근 집행일 추정'으로 물러난다.
-    c = _secrets_section("criteo")
-    if c and c.get("client_id") and c.get("client_secret"):
-        try:
-            token = _criteo_token(c)
-            tab = _gc_channel("크리테오")
-            end_d = kst_today() - timedelta(days=1)
-            vers = ([str(c["api_version"]).strip()] if c.get("api_version") else []) + \
-                CRITEO_VERSION_CANDIDATES
-            ad2set, sets, _rep, ad_stat, set_names = {}, {}, [], {}, {}
-            _crit_ver, _crit_adv = None, ""
-            for v in vers:
-                adv = str(c.get("advertiser_id", "") or "").strip() or _criteo_advertiser_ids(token, v)
-                if not adv:
-                    continue
-                r = _criteo_post(f"/{v}/statistics/report", token, {
-                    "advertiserIds": adv, "dimensions": ["AdId", "Ad", "AdsetId", "Adset", "Campaign"],
-                    "metrics": ["Displays"], "currency": "KRW",
-                    "startDate": str(end_d - timedelta(days=45)), "endDate": str(end_d),
-                    "format": "json"})
-                if r is None or r.status_code == 404:
-                    continue
-                if r.status_code >= 400:
-                    errs.append(f"크리테오(광고-광고세트): {r.text[:100]}")
-                    break
-                _crit_ver, _crit_adv = v, adv
-                p = r.json()
-                _rep = []
-                for row in (p.get("Rows") or p.get("rows") or []) if isinstance(p, dict) else []:
-                    _an = str(row.get("Ad") or "").strip()
-                    nm = _creative_image_key(_an)
-                    if nm and _an.lower() != "unknown":
-                        ad2set.setdefault(nm, set()).add(
-                            (str(row.get("AdsetId") or ""), str(row.get("Adset") or "")))
-                        _rep.append((_an, nm, str(row.get("AdId") or ""), str(row.get("AdsetId") or ""),
-                                     str(row.get("Adset") or ""), str(row.get("Campaign") or "")))
-                import requests as _rq
-                # 광고(Ad) 하나하나의 집행 상태 — ads 목록의 adDeliveryStatus(진단으로 확인한 키).
-                # 광고세트가 켜져 있어도 광고를 따로 꺼둘 수 있어서, 둘 다 켜져야 ON으로 본다.
-                ad_stat = {}
-                try:
-                    ad_stat = _criteo_ad_statuses(token, v, adv,
-                                                  [x[2] for x in _rep if x[2] and x[2] != "-1"])
-                except Exception as _e:
-                    errs.append(f"크리테오(광고 상태): {str(_e)[:80]}")
-                out[("__criteo_ad_status_values__", tab)] = sorted(
-                    {s for s, _ in ad_stat.values()}) if ad_stat else []
-                rs = _rq.post(f"{CRITEO_BASE}/{v}/marketing-solutions/ad-sets/search",
-                              headers={"Authorization": f"Bearer {token}",
-                                       "Content-Type": "application/json"},
-                              json={"filters": {"advertiserIds": [x.strip() for x in adv.split(",")]}},
-                              timeout=60)
-                if rs.status_code < 400:
-                    for it in (rs.json() or {}).get("data", []):
-                        at = it.get("attributes") or {}
-                        sch = at.get("schedule") or {}
-                        act = str(sch.get("activationStatus") or "").lower()
-                        dlv = str(sch.get("deliveryStatus") or "").lower()
-                        on = (act == "on") and dlv not in ("archived", "inactive", "draft", "ended")
-                        sets[str(it.get("id"))] = on
-                        sets["name:" + str(at.get("name") or "")] = on
-                        set_names[str(it.get("id"))] = str(at.get("name") or "")
-                else:
-                    errs.append(f"크리테오(광고세트 상태): {rs.status_code}")
-                break
-            def _ad_on(aid):
-                s, e = ad_stat.get(aid, ("", None))
-                s = str(s or "").strip().lower().replace("_", "").replace(" ", "")
-                if s in ("live", "active", "running", "on", "delivering", "eligible"):
-                    on_ = True
-                elif s in ("paused", "inactive", "off", "archived", "ended", "notlive",
-                           "draft", "stopped", "deleted", "notdelivering", "expired"):
-                    on_ = False
-                else:
-                    on_ = None            # 모르는 값이면 광고세트 상태만 본다
-                try:
-                    if e and pd.to_datetime(e, utc=True).date() < kst_today():
-                        on_ = False       # 종료일이 지난 광고
-                except Exception:
-                    pass
-                return on_
-            _seen = set()
-            for _an, nm, aid, sid, sname, camp in _rep:
-                s_on = sets.get(sid, sets.get("name:" + sname))
-                a_on = _ad_on(aid)
-                on = (bool(s_on) and a_on is not False) if s_on is not None else a_on
-                if on is None:
-                    continue
-                out.setdefault((tab, nm), []).append((sname, on))
-                if (aid, sid) in _seen:
-                    continue
-                _seen.add((aid, sid))
-                out.setdefault(("__ads__", tab), []).append(dict(
-                    ch="크리테오", name=_an, adset=sname, on=on, campaign=camp or sname,
-                    created_time=None))
-            # 리포트는 노출이 1번이라도 난 광고만 준다 — 어제 올린 배너가 아직 노출 0이면 목록에서
-            # 빠진다(2026-11-11 요청: 올린 소재는 노출 0이라도 표에 보여야 한다). 광고 목록 API에서
-            # 리포트에 없는 켜진 광고를 더 붙인다.
-            if _crit_ver and _crit_adv:
-                try:
-                    _seen_ads = {a for a, _ in _seen}
-                    _set_camp = {sid: camp for _an, nm, aid, sid, sname, camp in _rep if sid}
-                    for ad in _criteo_list_ads(token, _crit_ver, _crit_adv):
-                        aid = str(ad.get("id") or "")
-                        if not aid or aid in _seen_ads:
-                            continue
-                        _an = str(ad.get("name") or "").strip()
-                        nm = _creative_image_key(_an)
-                        if not nm:
-                            continue
-                        sid = str(ad.get("adSetId") or "")
-                        sname = set_names.get(sid, "")
-                        s_on = sets.get(sid)
-                        a_st = str(ad.get("status") or "").strip().lower().replace("_", "")
-                        a_on = None if not a_st else a_st in (
-                            "live", "active", "running", "on", "delivering", "eligible")
-                        try:
-                            if ad.get("endDate") and pd.to_datetime(ad["endDate"], utc=True).date() < kst_today():
-                                a_on = False
-                        except Exception:
-                            pass
-                        on = (bool(s_on) and a_on is not False) if s_on is not None else bool(a_on)
-                        if not on:
-                            continue      # 꺼진 옛 광고는 늘리지 않는다
-                        out.setdefault((tab, nm), []).append((sname, on))
-                        out.setdefault(("__ads__", tab), []).append(dict(
-                            ch="크리테오", name=_an, adset=sname, on=on,
-                            campaign=_set_camp.get(sid) or sname,
-                            created_time=ad.get("startDate")))
-                except Exception as _e:
-                    errs.append(f"크리테오(광고 목록): {str(_e)[:100]}")
-        except Exception as e:
-            errs.append(f"크리테오: {str(e)[:120]}")
-
-    # ── 카카오모먼트 ── 캠페인·광고그룹·소재가 모두 ON인 소재만 켜진 것으로 본다(config).
-    # 보고서는 노출이 난 소재만 주므로, 목록에서 켜진 소재를 받아야 막 올린 노출 0 소재도 보인다.
-    _kcfg = _secrets_section("kakao_moment")
-    if _kcfg and _kcfg.get("ad_account_id"):
-        try:
-            import requests as _rqk
-            tab = _gc_channel(KAKAO_MOMENT_CHANNEL)
-            _ks = _rqk.Session()
-            _ks.headers.update({"Authorization": f"Bearer {_kakao_access_token(_kcfg)}",
-                                "adAccountId": str(_kcfg["ad_account_id"]).strip()})
-
-            def _k_on(x):
-                return str(x.get("config") or "").upper() == "ON"
-            for cp in _kakao_list(_ks, "campaigns"):
-                if cp.get("id") is None:
-                    continue
-                cname = str(cp.get("name") or "")
-                time.sleep(0.3)
-                for ag in _kakao_list(_ks, "adGroups", {"campaignId": cp["id"]}):
-                    if ag.get("id") is None:
-                        continue
-                    gname = str(ag.get("name") or "")
-                    time.sleep(0.3)
-                    for cr in _kakao_list(_ks, "creatives", {"adGroupId": ag["id"]}):
-                        _an = str(cr.get("name") or "").strip()
-                        nm = _creative_image_key(_an)
-                        if not nm or str(cr.get("config") or "").upper() == "DEL":
-                            continue
-                        on = _k_on(cp) and _k_on(ag) and _k_on(cr)
-                        _why = ("캠페인 OFF" if not _k_on(cp) else "광고그룹 OFF" if not _k_on(ag)
-                                else "소재 OFF" if not _k_on(cr) else "캠페인·그룹·소재 ON")
-                        out.setdefault((tab, nm), []).append((gname, on))
-                        out.setdefault(("__ads__", tab), []).append(dict(
-                            ch=KAKAO_MOMENT_CHANNEL, name=_an, adset=gname, on=on, campaign=cname, why=_why,
-                            created_time=cr.get("createdDate") or cr.get("createdAt")
-                            or cr.get("created_time")))
-        except Exception as e:
-            errs.append(f"카카오모먼트: {str(e)[:120]}")
+            fn(o, e)
+        except Exception as _ex:
+            e.append(f"{fn.__name__[5:]} 상태 오류: {str(_ex)[:120]}")
+        return o, e
+    with _TPE(max_workers=5) as _ex:
+        _res = list(_ex.map(_run, [_sec_meta, _sec_gfa, _sec_google, _sec_criteo, _sec_kakao]))
+    for o, e in _res:
+        for k, v in o.items():
+            if k in out and isinstance(out[k], list) and isinstance(v, list):
+                out[k] = out[k] + v
+            else:
+                out[k] = v
+        errs.extend(e)
     return out, errs
 
 
