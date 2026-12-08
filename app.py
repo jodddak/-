@@ -18078,6 +18078,12 @@ def _gc_is_bf(c) -> bool:
     return any(w in low for w in ("블랙프라이데이", "블프", "blackfriday"))
 
 
+def _gc_is_wf(c) -> bool:
+    """윈터페스티벌(2026-12 행사) 캠페인·광고그룹 — 블프처럼 품목으로 따로 묶는다(2026-12-08 요청)."""
+    low = str(c or "").lower().replace(" ", "")
+    return any(w in low for w in ("윈터페스티벌", "윈터페스타", "winterfest"))
+
+
 # 블랙프라이데이 소재 코드 — 매체 공통으로 '261109_트렌치코트'처럼 이 날짜로 시작한다(2026-11-10 확인:
 # 메타·GFA MO 블프 캠페인 소재, 크리테오 스태틱_리텐션에 새로 넣은 배너 6개).
 GC_BF_CREATIVE_PREFIXES = ("261109",)
@@ -18095,6 +18101,8 @@ def _gc_item_of_campaign(c):
     # 블랙프라이데이(2026-11-10 시작) — 소재가 코트·자켓이라도 행사 캠페인이므로 따로 묶는다
     if _gc_is_bf(low):
         return GC_ITEM_BF
+    if _gc_is_wf(low):
+        return GC_ITEM_WF
     if _gc_is_ab(low):
         return GC_ITEM_AB
     if "감사제" in low:
@@ -18671,6 +18679,8 @@ def _gc_detail_target_label(row):
                 _ev = " · 고객감사제"
             elif _it == GC_ITEM_BF and any(_gc_is_bf(c) for c in _cands):
                 _ev = " · 블랙프라이데이"
+            elif _it == GC_ITEM_WF and any(_gc_is_wf(c) for c in _cands):
+                _ev = " · 윈터페스티벌"
     return pretty + (f" ({suffix})" if suffix else "") + _ev + (" - OFF" if historical else "")
 
 
@@ -18712,11 +18722,12 @@ GC_ITEM_AB = "A/B테스트"
 GC_ITEM_EVENT = "고객감사제"
 GC_ITEM_BEST = "베스트"
 GC_ITEM_BF = "블랙프라이데이"
+GC_ITEM_WF = "윈터페스티벌"
 # 외부몰 GFA는 품목별 캠페인이 없다 — PC·MO 데일리 캠페인 하나씩에 광고그룹(패션관심타겟·방문자180일·
 # 쇼핑관심타겟·…_블프)만 있다(2026-11-11 담당자 확인). 그래서 수트/아우터가 아니라 '데일리 / 블프'로 가른다.
 GC_ITEM_DAILY = "데일리"
 GC_ITEMS = [GC_ITEM_SUIT, GC_ITEM_OUTER, GC_ITEM_INNER, GC_ITEM_DAILY, GC_ITEM_AB, GC_ITEM_EVENT,
-            GC_ITEM_BEST, GC_ITEM_BF]
+            GC_ITEM_BEST, GC_ITEM_WF, GC_ITEM_BF]
 
 
 def _gc_zero_batch(campaigns, grp_text):
@@ -18832,7 +18843,7 @@ def _gc_item_group(row) -> str:
     if campaigns and all(_gc_is_ext_daily(c) for c in campaigns):
         # 외부몰 GFA 데일리 캠페인 — 광고그룹 이름으로만 가른다(패션관심타겟_블프 → 블프)
         grp = " ".join(str(x or "") for x in (row.get("target"), media.get("_adset")))
-        return GC_ITEM_BF if _gc_is_bf(grp) else GC_ITEM_DAILY
+        return GC_ITEM_BF if _gc_is_bf(grp) else GC_ITEM_WF if _gc_is_wf(grp) else GC_ITEM_DAILY
     # 카카오모먼트도 품목별 캠페인이 아니라 '데일리' 캠페인 하나 + 블랙프라이데이 캠페인이다
     # (STCO_모먼트_데일리_전환 / GA utm_campaign=데일리, 2026-11-12). 발마칸·코트 소재라고
     # 아우터로 가르면 관리자 구조와 안 맞는다.
@@ -23093,15 +23104,23 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
 
             def _item_off_for(label, _it):
                 # 디바이스 TOTAL은 PC·MO 탭마다 따로 판단해서 **모두 꺼졌을 때만** 회색으로 둔다
-                if label == GFA_PC_OWN:
-                    # GFA는 상태 API가 없다 — 담당자 확인(2026-11-10 관리자 화면): PC 자사몰은
-                    # 블랙프라이데이_PC만 켜짐(베스트_PC도 꺼짐)
-                    _off = _it != GC_ITEM_BF
-                elif label in (GFA_MO_OWN, GFA_PC_EXT, GFA_MO_EXT) and _it == GC_ITEM_BF:
-                    # GFA는 상태 API가 없다 — 블프 캠페인은 자사몰 MO·외부몰 PC/MO 모두 집행 중
-                    # (11/10 외부몰 MO 블프 소재 12개 실적 확인). 실적이 있으면 켜진 것으로 본다.
-                    _off = False
-                elif _it in (GC_ITEM_EVENT, GC_ITEM_AB, GC_ITEM_BF):
+                if label in (GFA_PC_OWN, GFA_MO_OWN, GFA_PC_EXT, GFA_MO_EXT):
+                    # GFA는 상태 API가 없다 — '라이브 소재 목록'의 캠페인 키워드로 켜진 품목을 본다
+                    # (수트·아우터·셔츠·베스트·윈터페스티벌 / 외부몰은 광고그룹이라 데일리).
+                    # 목록이 없으면 모른다 → 회색으로 만들지 않는다. 예전의 '11/10 PC는 블프만 켜짐'
+                    # 고정값이 남아 12월에 수트·아우터가 OFF로 보였다(2026-12-08).
+                    _live = (_manual_status or {}).get(("__live__", label)) or {}
+                    if not _live:
+                        _off = False
+                    else:
+                        _li = set()
+                        for _kw in _live:
+                            _ki = _gc_item_of_campaign(_kw)
+                            if _ki is None and _kw in ("셔츠",):
+                                _ki = GC_ITEM_INNER
+                            _li.add(_ki if _ki else (GC_ITEM_DAILY if label in (GFA_PC_EXT, GFA_MO_EXT) else None))
+                        _off = _it not in _li and None not in _li
+                elif _it in (GC_ITEM_EVENT, GC_ITEM_AB, GC_ITEM_BF, GC_ITEM_WF):
                     _off = _it not in _on_items
                 elif label == "TOTAL" or not _ads_for or None in _on_items:
                     # 상태를 모르는 매체(GFA MO·애드부스트 등)가 섞였거나 품목을 못 가린 켜진 광고가
