@@ -18821,7 +18821,7 @@ def _gc_paint_off():
 })();</script>""", height=0)
 
 
-def _gc_choice(label: str, options: list, key: str, counts: dict = None, off=None) -> str:
+def _gc_choice(label: str, options: list, key: str, counts: dict = None, off=None, share: str = None) -> str:
     """버튼처럼 생긴 한 줄 선택. Streamlit 기본 segmented_control(1.40+)을 쓰고, 없으면 라디오.
 
     라디오를 CSS로 버튼처럼 꾸며 썼는데, Streamlit 버전이 바뀌면서 꾸밈이 일부만 먹어
@@ -18837,12 +18837,28 @@ def _gc_choice(label: str, options: list, key: str, counts: dict = None, off=Non
         st.session_state.pop(key, None)
     fmt = (lambda o: (f"{o} - OFF" if o in off else str(o))
            + (f" ({counts[o]})" if counts and o in counts else ""))
+    # 고른 값을 부품 상태와 따로 기억해 둔다(2026-12-09). 디바이스 TOTAL/PC/MO는 속으로 서로 다른
+    # 탭이라 필터 키도 달랐다 — PC를 누르면 PC 탭의 필터가 처음부터(TOTAL) 그려지고, 안 그려진
+    # 탭 부품 값은 Streamlit이 지워서 돌아와도 풀려 있었다. share(같은 매체 묶음 이름)를 주면
+    # 디바이스를 바꿔도 같은 선택을 이어받는다. 같은 부품이 직전에 그려졌으면 방금 누른 값이 우선.
+    _keep = f"_gc_keep_{share or key}"
+    _last = f"_gc_last_{share or key}"
+    _cur = st.session_state.get(key)
+    if st.session_state.get(_last, key) != key or _cur not in options:
+        _cur = st.session_state.get(_keep)
+    if _cur not in options:
+        _cur = options[0]
+    st.session_state[key] = _cur
     if hasattr(st, "segmented_control"):
-        v = st.segmented_control(label, options, default=options[0], key=key, format_func=fmt,
+        v = st.segmented_control(label, options, key=key, format_func=fmt,
                                  selection_mode="single", label_visibility="collapsed")
-        return v if v in options else options[0]
-    return st.radio(label, options, horizontal=True, key=key, format_func=fmt,
-                    label_visibility="collapsed")
+        v = v if v in options else _cur
+    else:
+        v = st.radio(label, options, horizontal=True, key=key, format_func=fmt,
+                     label_visibility="collapsed")
+    st.session_state[_keep] = v
+    st.session_state[_last] = key
+    return v
 
 
 def _gc_item_of_text(text) -> str | None:
@@ -22938,6 +22954,9 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             _combo = _gc_dev_combo.get(label)
             _multi = label == "TOTAL" or bool(_combo)
             _lbl_name = (_gc_dev_combo_name[label] + " TOTAL") if _combo else label
+            # 디바이스(TOTAL/PC/MO)를 바꿔도 타겟팅·품목·세부 타겟팅 선택을 이어받게 묶음 이름으로 공유
+            _fshare = None if _gc_render_all else (
+                _gc_dev_combo_name.get(label) or (_dev_of[label][0] if label in _dev_of else label))
             _gfa_own = label in (GFA_PC_OWN, GFA_MO_OWN) or bool(
                 _combo and set(_combo) <= {GFA_PC_OWN, GFA_MO_OWN})
             keep = list(_total_keep) if label == "TOTAL" else (list(_combo) if _combo else [label])
@@ -23128,7 +23147,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 _fc1.markdown('<div class="gc-flt-lbl">타겟팅</div>', unsafe_allow_html=True)
                 with _fc2:
                     seg = _gc_choice("타겟팅", [GC_SEG_ALL, GC_SEG_NEW, GC_SEG_RT],
-                                     key=f"gc_seg_{ti}",
+                                     key=f"gc_seg_{ti}", share=_fshare and f"seg::{_fshare}",
                                      counts={GC_SEG_NEW: _seg_n, GC_SEG_RT: _seg_r})
 
             item = GC_ITEM_ALL
@@ -23234,7 +23253,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                               + [i for i in _item_cnt if i in _item_off])
                 with _ic2:
                     item = _gc_choice("품목", [GC_ITEM_ALL] + _item_opts,
-                                      key=f"gc_item_{ti}", counts=_item_cnt, off=_item_off)
+                                      key=f"gc_item_{ti}", counts=_item_cnt, off=_item_off,
+                                      share=_fshare and f"item::{_fshare}")
                 if _item_off:
                     _gc_paint_off()
                 if item == GC_ITEM_BF and not _item_cnt.get(GC_ITEM_BF):
@@ -23267,7 +23287,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     if st.session_state.get(_campaign_key) not in _campaign_options:
                         st.session_state.pop(_campaign_key, None)
                     with _cc2:
-                        manager_campaign = _gc_choice("캠페인", _campaign_options, key=_campaign_key)
+                        manager_campaign = _gc_choice("캠페인", _campaign_options, key=_campaign_key,
+                                                     share=_fshare and f"camp::{_fshare}")
                     if manager_campaign != GC_DETAIL_ALL:
                         if not rows.empty:
                             rows = rows[rows.apply(lambda r: _gc_actual_campaign_label(r) == manager_campaign, axis=1)].copy()
@@ -23607,7 +23628,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     with _tc2:
                         detail_target = _gc_choice("세부 타겟팅", _target_options,
                                                    key=_detail_key, counts=_detail_counts,
-                                                   off=_camp_off)
+                                                   off=_camp_off,
+                                                   share=_fshare and f"detail::{_fshare}")
                 # 지금 운영 안 하는 묶음( - OFF)은 맨 끝 + 회색으로 — 버튼은 Streamlit 부품이라
                 # 글자로 골라 칠하는 작은 스크립트를 한 번 붙인다(화면이 바뀌어도 다시 칠한다).
                 if any(" - OFF" in o_ for o_ in _target_options) or _camp_off:
