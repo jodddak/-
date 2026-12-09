@@ -6512,7 +6512,7 @@ def render_creative_performance(creatives: pd.DataFrame):
 # 사이드바 그룹 네비게이션 (신규 — st.tabs() 대체)
 # ──────────────────────────────────────────────────────────────
 NAV_GROUPS = {
-    "GA 유입 리포트": ["채널 퍼널 리포트", "채널 성과", "소재별 성과", "예산 관리",
+    "GA 유입 리포트": ["채널 퍼널 리포트", "채널 성과", "소재별 성과", "월별 추이", "예산 관리",
                     "자사몰/GA 매출 분석", "GA 매체별 유입 경로"],
     "성과 리포트": ["종합 대시보드", "매체별 성과", "타겟팅별 성과",
                  "소재별 성과 (대행사)", "예산 현황"],
@@ -15202,6 +15202,376 @@ def _cp_period_bar(prefix: str, src_label: str):
     return start, end
 
 
+def _cp_media_frame(ad_spend, ga_daily, mst, channel_mix, budget, start: date, end: date):
+    """채널 성과 표의 매체별 한 줄(광고비·GA 구매·매출·예산)을 만든다 — 채널 성과와 월별 추이가 같이 쓴다.
+    돌려주는 값: (df, ga_map, _ex_ga, _rc_ga, n_months)"""
+    # ── 집계 ─────────────────────────────────────────────
+    spend = _cp_spend_by_channel(ad_spend, start, end)
+    spend_map = {r["channel"]: r for _, r in spend.iterrows()} if not spend.empty else {}
+    ga_map, _ex_ga, _rc_ga = cp_ga_map_adjusted(ga_daily, mst, start, end)
+    # 기간이 여러 달에 걸치면(최근 30일, 1~8월 직접 지정) 그 달들의 예산을 전부 더한다.
+    # 예전엔 시작일이 속한 한 달 예산만 써서, 8개월 광고비를 1개월 예산으로 나눠 소진율이
+    # 800%처럼 나왔다.
+    _months = []
+    _m = start.replace(day=1)
+    while _m <= end:
+        _months.append(_m)
+        _m = (_m + timedelta(days=32)).replace(day=1)
+    budget_map = {}
+    for _m in _months:
+        for k, v in _cp_month_budget(channel_mix, _m, budget).items():
+            budget_map[k] = budget_map.get(k, 0.0) + float(v or 0)
+    n_months = len(_months)
+
+    # ── 외부몰 구매·매출은 매체가 신고한 값을 쓴다 ───────────────
+    # 외부몰(스마트스토어)로 보낸 광고는 자사몰 GA4에 매출이 아예 안 잡혀서 GA 기준으로는
+    # 늘 0원이다. 광고비만 더해지고 매출이 0이면 '부진'으로 읽히는데, 실제로는 '모르는 것'이다.
+    # 매체 API/리포트가 주는 구매·매출(메타는 purchase, GFA는 구매완료)을 대신 쓴다.
+    # 기준이 GA와 달라 자사몰 숫자와 그대로 더하면 안 되므로 표에 출처를 따로 적는다.
+    _ext_media_perf = {}
+    try:
+        _acd = _acd_latest()
+    except Exception:
+        _acd = None
+    if _acd is not None and not _acd.empty:
+        _a = _acd.copy()
+        _a["_d"] = pd.to_datetime(_a.get("report_date"), errors="coerce").dt.date
+        _a = _a[(_a["_d"] >= start) & (_a["_d"] <= end)]
+        for c in ("conversions", "revenue"):
+            _a[c] = pd.to_numeric(_a.get(c), errors="coerce").fillna(0)
+        # 소재별 성과와 같은 정리를 한다 — 제외 캠페인(마케팅팀 등)을 빼고, 같은 날·같은 광고에
+        # 광고세트별 행이 있으면 예전에 합쳐 저장한 행(adset='')은 안 센다(두 번 세지 않게).
+        if not _a.empty:
+            _a = _a[~_a["creative"].map(_google_campaign_excluded).astype(bool)]
+            if "campaign" in _a.columns:
+                _a = _a[~_a["campaign"].map(_google_campaign_excluded).astype(bool)]
+            if "adset" in _a.columns and not _a.empty:
+                _ad = _a["adset"].fillna("").astype(str).str.strip()
+                _has = (_a.assign(_x=_ad.ne(""))
+                        .groupby(["_d", "channel", "creative"])["_x"].transform("any"))
+                _a = _a[~(_has & _ad.eq(""))]
+        if not _a.empty:
+            _a["_canon"] = _a["channel"].map(_v4_canon_channel)
+            for _c, _sub in _a.groupby("_canon"):
+                _ext_media_perf[_c] = {"conv": float(_sub["conversions"].sum()),
+                                       "rev": float(_sub["revenue"].sum())}
+    # 네이버 쇼핑검색광고(외부몰)는 네이버 광고 시스템의 **구매완료** 전환수·전환매출액
+    try:
+        for _ch, _v in (fetch_naver_shopping_purchase(start, min(end, kst_today())) or {}).items():
+            _ext_media_perf[_v4_canon_channel(_ch)] = dict(_v)
+    except Exception:
+        pass
+
+    recs = []
+    for _, r in mst.iterrows():
+        sc = str(r.get("spend_channel") or "").strip()
+        sp = spend_map.get(sc, {})
+        budget = _media_budget(r, budget_map)
+        try:   # '예산 직접 지정'은 월 단위 값이라 걸친 달 수만큼 곱한다
+            # (외부몰 예산 파일 값은 이미 달마다 더해져 있어 곱하지 않는다)
+            if (float(r.get("budget_override") or 0) > 0
+                    and not _media_budget_is_ext(r, budget_map)):
+                budget *= n_months
+        except Exception:
+            pass
+        g = ga_map.get(r["media"], {"conv": 0.0, "rev": 0.0})
+        cost = float(sp.get("cost_incl_vat", 0) or 0)
+        _scope = r.get("scope", "자사몰")
+        _basis = "GA4"
+        if _scope in NON_GA_SCOPES and float(g["rev"] or 0) <= 0:
+            _mp = _ext_media_perf.get(_v4_canon_channel(sc)) or {}
+            if float(_mp.get("rev", 0) or 0) > 0 or float(_mp.get("conv", 0) or 0) > 0:
+                g = {"conv": float(_mp.get("conv", 0)), "rev": float(_mp.get("rev", 0))}
+                _basis = "매체"
+        recs.append({
+            "구분": _scope, "매체": r["media"],
+            "노출": float(sp.get("impressions", 0) or 0),
+            "클릭": float(sp.get("clicks", 0) or 0),
+            "비용": cost,
+            # 회원가입은 GA4 이벤트(회원가입_신규·sign_up) — 외부몰도 매체 신고값이 없어 GA 그대로
+            "회원가입": float((ga_map.get(r["media"]) or {}).get("su", 0.0) or 0.0),
+            "GA구매": g["conv"], "GA매출": g["rev"],
+            # 외부몰인데 매출이 0이면 ROAS를 0%가 아니라 '—'(모름)으로 둔다.
+            # 스마트스토어는 외부 스크립트를 못 붙여서 메타 픽셀도, GA4도 매출을 못 본다.
+            # 0%로 찍으면 '성과가 없다'로 읽히는데 실제로는 '측정이 안 된다'이다.
+            "GA ROAS": (None if (_scope in NON_GA_SCOPES and float(g["rev"] or 0) <= 0)
+                        else ((g["rev"] / cost * 100) if cost > 0 else None)),
+            "월예산": budget,
+            "예산 소진율": (cost / budget * 100) if budget > 0 else None,
+            "_src": sp.get("source", ""), "_basis": _basis,
+            "_order": _safe_order(r.get("sort_order")),
+        })
+    df = pd.DataFrame(recs)
+    return df, ga_map, _ex_ga, _rc_ga, n_months
+
+
+# ══════════════════════════════════════════════════════════════
+# 월별 추이 — 매체별 월 매출(PC/MO 쌓은 막대) + GA ROAS(선)  (2026-12-09 요청)
+#
+# 숫자는 채널 성과와 **같은 계산**(_cp_media_frame)을 달마다 돌려 얻는다 — 같은 달을 채널 성과에서
+# 보면 광고비·매출·ROAS가 똑같아야 한다. 매출의 PC/MO는 채널 성과 'PC/MO 보기'와 같은 방법으로
+# 나눈다(GFA 자사몰·외부몰·쇼핑검색·카카오모먼트). 그 밖의 GA 매체는 GA4 [소스/매체 × 기기]
+# 비중(desktop=PC, mobile·tablet=MO)으로 나누고, 나눌 근거가 없으면 '기기 미구분'으로 둔다.
+# ══════════════════════════════════════════════════════════════
+MT_SPLIT_FUNCS = ("GFA_자사몰", "GFA_외부몰", "네이버 쇼핑검색광고", "카카오모먼트")
+MT_COLORS = {"PC": "#3B6FD8", "MO": "#7FB2F0", "기기 미구분": "#C9CED8", "ROAS": "#E4572E"}
+
+
+def _mt_month_list(first: date, last: date) -> list:
+    out, m = [], first.replace(day=1)
+    while m <= last:
+        out.append(m)
+        m = (m + timedelta(days=32)).replace(day=1)
+    return out
+
+
+def _mt_month_rows(ad_spend, ga_daily, mst, channel_mix, budget, ms: date, me: date) -> pd.DataFrame:
+    """한 달(ms~me)의 매체별 광고비·매출(PC/MO/미구분)·구매."""
+    df, *_ = _cp_media_frame(ad_spend, ga_daily, mst, channel_mix, budget, ms, me)
+    if df is None or df.empty:
+        return pd.DataFrame()
+    gdev = {}
+    try:
+        g = fetch_ga4_device_by_source(ms, me)
+    except Exception:
+        g = pd.DataFrame()
+    if g is not None and not g.empty:
+        match = _cp_media_matcher(mst)
+        for _, r in g.iterrows():
+            md = match(r["source_medium"])
+            if not md:
+                continue
+            k = "PC" if str(r["device"]).lower() == "desktop" else "MO"
+            gdev.setdefault(md, {"PC": 0.0, "MO": 0.0})[k] += float(r["revenue"] or 0)
+    recs = []
+    for _, r in df.iterrows():
+        media = r["매체"]
+        cost, rev = float(r["비용"] or 0), float(r["GA매출"] or 0)
+        if cost <= 0 and rev <= 0:
+            continue
+        pc = mo = None
+        subs = []
+        try:
+            p = r.to_dict()
+            if media == GFA_OWN_MEDIA:
+                subs = _cp_gfa_device_split(mst, p, ms, me)
+            elif media == GFA_EXT_MEDIA:
+                subs = _cp_ext_report_split(p, "dev", ms, me)
+            elif media == "네이버 쇼핑검색광고":
+                subs = _cp_shopping_device_split(p, ms, me)
+            elif media == KAKAO_MOMENT_CHANNEL:
+                subs = _cp_kakao_device_split(mst, p, ms, me)
+        except Exception:
+            subs = []
+        if subs:
+            pc = sum(float(s.get("GA매출") or 0) for s in subs if s.get("매체") == "PC")
+            mo = sum(float(s.get("GA매출") or 0) for s in subs if s.get("매체") == "MO")
+        elif r.get("_basis") != "매체" and media in gdev and sum(gdev[media].values()) > 0:
+            _t = sum(gdev[media].values())
+            pc = rev * gdev[media]["PC"] / _t
+            mo = rev - pc
+        pc, mo = float(pc or 0), float(mo or 0)
+        unk = max(rev - pc - mo, 0.0)
+        recs.append({"month": ms, "구분": r["구분"], "매체": media, "_order": r.get("_order", 100),
+                     "광고비": cost, "매출": rev, "구매": float(r["GA구매"] or 0),
+                     "PC": pc, "MO": mo, "기기 미구분": unk, "_basis": r.get("_basis", "GA4")})
+    return pd.DataFrame(recs)
+
+
+def _mt_data(ad_spend, ga_daily, mst, channel_mix, budget, months: list, last: date) -> pd.DataFrame:
+    """달마다 계산한 결과를 세션에 보관한다(지난 달은 안 바뀌므로 다시 안 돈다)."""
+    sig = (len(ad_spend) if ad_spend is not None else 0, len(ga_daily) if ga_daily is not None else 0)
+    store = st.session_state.setdefault("_mt_cache", {})
+    frames = []
+    prog = None
+    _me = lambda m: min((m.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1), last)
+    todo = [m for m in months if (m, _me(m), sig) not in store]
+    for i, m in enumerate(months):
+        me = min((m.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1), last)
+        key = (m, me, sig)
+        if key not in store:
+            if prog is None and len(todo) > 1:
+                prog = st.progress(0.0, text="달마다 채널 성과와 같은 방식으로 계산하는 중…")
+            try:
+                store[key] = _mt_month_rows(ad_spend, ga_daily, mst, channel_mix, budget, m, me)
+            except Exception as e:
+                st.caption(f"⚠️ {m:%Y-%m} 계산 실패 — {str(e)[:150]}")
+                store[key] = pd.DataFrame()
+            if prog is not None:
+                prog.progress((i + 1) / len(months), text=f"{m:%Y년 %m월} 계산 완료")
+        frames.append(store[key])
+    if prog is not None:
+        prog.empty()
+    frames = [f for f in frames if f is not None and not f.empty]
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def _mt_total(d: pd.DataFrame) -> pd.DataFrame:
+    """TOTAL — 채널 성과 '전체' 카드와 같은 기준: 광고비는 전부, 매출은 GA 기준 매체만."""
+    if d.empty:
+        return d
+    g = d[d["_basis"] != "매체"]
+    cost = d.groupby("month")["광고비"].sum()
+    agg = g.groupby("month")[["매출", "구매", "PC", "MO", "기기 미구분"]].sum()
+    out = agg.reindex(cost.index).fillna(0)
+    out["광고비"] = cost
+    return out.reset_index()
+
+
+def _mt_fig(t: pd.DataFrame, title: str, cur_month: date, height: int = 420, compact: bool = False):
+    import plotly.graph_objects as go
+    t = t.sort_values("month").copy()
+    t["ROAS"] = [(r / c * 100) if c > 0 else None for r, c in zip(t["매출"], t["광고비"])]
+    span_years = len({m.year for m in t["month"]}) > 1
+    x = [(f"{m:%y.%m}" if span_years else f"{m.month}월") + (" (진행 중)" if m == cur_month else "")
+         for m in t["month"]]
+    op = [0.45 if m == cur_month else 1.0 for m in t["month"]]
+    fig = go.Figure()
+    cd = list(zip(t["광고비"], t["매출"], t["ROAS"].fillna(0), t["구매"]))
+    hov = ("<b>%{x}</b><br>광고비 %{customdata[0]:,.0f}원<br>매출 %{customdata[1]:,.0f}원"
+           "<br>ROAS %{customdata[2]:,.0f}%<br>구매 %{customdata[3]:,.0f}건<extra>%{fullData.name} %{y:,.0f}원</extra>")
+    for k in ("PC", "MO", "기기 미구분"):
+        if k == "기기 미구분" and float(t[k].sum()) <= 0:
+            continue
+        fig.add_bar(x=x, y=t[k], name=f"매출 {k}" if k != "기기 미구분" else "매출 (기기 미구분)",
+                    marker=dict(color=MT_COLORS[k], opacity=op), customdata=cd, hovertemplate=hov)
+    fig.add_scatter(x=x, y=t["ROAS"], name="ROAS", yaxis="y2", mode="lines+markers+text",
+                    line=dict(color=MT_COLORS["ROAS"], width=3, shape="spline", smoothing=0.8),
+                    marker=dict(size=9, color="white", line=dict(color=MT_COLORS["ROAS"], width=2.5)),
+                    text=[f"{v:,.0f}%" if v == v and v is not None else "" for v in t["ROAS"]],
+                    textposition="top center", textfont=dict(size=11 if compact else 12, color=MT_COLORS["ROAS"]),
+                    customdata=cd, hovertemplate=hov, connectgaps=True)
+    _rmax = max([v for v in t["ROAS"] if v is not None and v == v] + [OPS_KPI_ROAS_LOW]) * 1.25
+    fig.add_shape(type="line", xref="paper", x0=0, x1=1, yref="y2", y0=OPS_KPI_ROAS_LOW, y1=OPS_KPI_ROAS_LOW,
+                  line=dict(color="#E4572E", width=1, dash="dot"))
+    fig.add_annotation(xref="paper", x=1, yref="y2", y=OPS_KPI_ROAS_LOW, text=f"기준 {OPS_KPI_ROAS_LOW:.0f}%",
+                       showarrow=False, xanchor="right", yanchor="bottom", font=dict(size=10, color="#E4572E"))
+    fig.update_layout(
+        title=dict(text=title, font=dict(size=14 if compact else 16)), barmode="stack", height=height,
+        margin=dict(l=10, r=10, t=50 if not compact else 40, b=10), plot_bgcolor="white",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, font=dict(size=11)),
+        showlegend=not compact, hovermode="x unified" if not compact else "closest",
+        yaxis=dict(title=None if compact else "매출(원)", gridcolor="#EEF0F4", tickformat="~s", rangemode="tozero"),
+        yaxis2=dict(title=None if compact else "ROAS(%)", overlaying="y", side="right", showgrid=False,
+                    range=[0, _rmax], ticksuffix="%"),
+        bargap=0.45)
+    return fig
+
+
+def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budget=None):
+    """월별 추이 — 매체별 월 매출(PC/MO 쌓은 막대) + GA ROAS(곡선)."""
+    st.markdown("## 📈 월별 추이")
+    st.caption("막대 = 월 매출(PC·MO로 나눠 쌓음) · 선 = GA ROAS · 점선 = 사내 기준 ROAS "
+               f"{OPS_KPI_ROAS_LOW:.0f}%. 숫자는 **채널 성과와 같은 계산**이라 같은 달을 채널 성과에서 보면 똑같습니다.")
+    mst = media_master_frame(master)
+    today = kst_today()
+    last = today - timedelta(days=1)                   # 이번 달은 1일~어제
+    cur_month = last.replace(day=1)
+    # 데이터가 있는 첫 달(광고비·GA 둘 다 있는 달부터)
+    def _first(df_):
+        try:
+            return pd.to_datetime(df_["report_date"], errors="coerce").min().date()
+        except Exception:
+            return None
+    _f = [d for d in (_first(ad_spend), _first(ga_daily)) if d]
+    first_ok = max(_f).replace(day=1) if _f else cur_month
+    all_months = _mt_month_list(first_ok, cur_month)
+
+    c1, c2, c3 = st.columns([0.35, 0.35, 0.3])
+    with c1:
+        preset = st.radio("기간", ["최근 6개월", "최근 12개월", "올해", "직접 선택"], horizontal=True,
+                          key="mt_preset", label_visibility="collapsed")
+    if preset == "최근 6개월":
+        months = all_months[-6:]
+    elif preset == "최근 12개월":
+        months = all_months[-12:]
+    elif preset == "올해":
+        months = [m for m in all_months if m.year == cur_month.year]
+    else:
+        lab = [f"{m:%Y-%m}" for m in all_months]
+        with c2:
+            a, b = st.select_slider("월 범위", options=lab, value=(lab[max(0, len(lab) - 6)], lab[-1]),
+                                    key="mt_range", label_visibility="collapsed")
+        months = [m for m in all_months if a <= f"{m:%Y-%m}" <= b]
+    if not months:
+        st.info("보여줄 달이 없습니다.")
+        return
+    with c3:
+        st.caption(f"데이터가 있는 첫 달: **{first_ok:%Y년 %m월}** · 이번 달은 {cur_month.month}/1~{last.month}/{last.day} (연한 막대)")
+
+    d = _mt_data(ad_spend, ga_daily, mst, channel_mix, budget, months, last)
+    if d.empty:
+        st.info("선택한 기간에 광고비·매출 데이터가 없습니다.")
+        return
+    order = (d.groupby("매체")["_order"].min().sort_values().index.tolist())
+    tot = _mt_total(d)
+
+    # ── 매체 버튼 ──
+    opts = ["TOTAL"] + order
+    sel = _gc_choice("매체", opts, key="mt_media")
+    if sel == "TOTAL":
+        t, ttl = tot, "TOTAL (채널 성과 '전체'와 같은 기준)"
+    else:
+        t = d[d["매체"] == sel].groupby("month")[["광고비", "매출", "구매", "PC", "MO", "기기 미구분"]].sum().reset_index()
+        t = t.set_index("month").reindex(months).fillna(0)
+        t.index.name = "month"
+        t = t.reset_index()
+        ttl = sel
+    st.plotly_chart(_mt_fig(t, ttl, cur_month), use_container_width=True, key="mt_main")
+    if sel == "TOTAL":
+        st.caption("TOTAL 매출은 GA 기준 매체만 더합니다(외부몰의 '매체 신고 매출'은 기준이 달라 빼고, 광고비는 전부 포함) — "
+                   "채널 성과 상단 'GA 매출 ROAS' 카드와 같은 계산입니다.")
+    elif (d.loc[d["매체"] == sel, "_basis"] == "매체").any():
+        st.caption(f"ℹ️ {sel} 매출은 자사몰 GA4에 안 잡혀 **매체가 신고한 값**입니다(채널 성과와 같음).")
+
+    # ── 매체별 작은 차트 ──
+    with st.expander("🧩 매체별 한눈에 보기", expanded=True):
+        cols = st.columns(2)
+        for i, md in enumerate(order):
+            tm = d[d["매체"] == md].groupby("month")[["광고비", "매출", "구매", "PC", "MO", "기기 미구분"]].sum()
+            tm = tm.reindex(months).fillna(0)
+            tm.index.name = "month"
+            with cols[i % 2]:
+                st.plotly_chart(_mt_fig(tm.reset_index(), md, cur_month, height=290, compact=True),
+                                use_container_width=True, key=f"mt_small_{i}")
+        st.caption("작은 차트: 진한 파랑 = PC 매출 · 연한 파랑 = MO 매출 · 회색 = 기기 미구분 · 빨간 선 = ROAS")
+
+    # ── 숫자 표 ──
+    rows = []
+    src = d if sel == "TOTAL" else d[d["매체"] == sel]
+    for md in (order if sel == "TOTAL" else [sel]):
+        sub = src[src["매체"] == md].set_index("month").reindex(months)
+        prev = None
+        for m in months:
+            r = sub.loc[m] if m in sub.index else None
+            cost = float(r["광고비"]) if r is not None and r["광고비"] == r["광고비"] else 0.0
+            rev = float(r["매출"]) if r is not None and r["매출"] == r["매출"] else 0.0
+            roas = (rev / cost * 100) if cost > 0 else None
+            rows.append({"월": f"{m:%Y-%m}" + (" (진행 중)" if m == cur_month else ""), "매체": md,
+                         "광고비": cost, "매출 PC": float(r["PC"]) if r is not None and r["PC"] == r["PC"] else 0.0,
+                         "매출 MO": float(r["MO"]) if r is not None and r["MO"] == r["MO"] else 0.0,
+                         "매출 기기 미구분": float(r["기기 미구분"]) if r is not None and r["기기 미구분"] == r["기기 미구분"] else 0.0,
+                         "매출 합계": rev, "ROAS(%)": roas,
+                         "전월 대비 ROAS(%p)": (roas - prev) if (roas is not None and prev is not None) else None})
+            prev = roas
+    tb = pd.DataFrame(rows)
+    st.markdown("#### 월 × 매체 표")
+    st.dataframe(tb, use_container_width=True, hide_index=True, column_config={
+        c: st.column_config.NumberColumn(format="localized") for c in ("광고비", "매출 PC", "매출 MO", "매출 기기 미구분", "매출 합계")
+    } | {"ROAS(%)": st.column_config.NumberColumn(format="%.0f%%"),
+         "전월 대비 ROAS(%p)": st.column_config.NumberColumn(format="%+.0f")})
+    try:
+        import io
+        bio = io.BytesIO()
+        tb.to_excel(bio, index=False, sheet_name="월별 추이")
+        st.download_button("📗 엑셀로 내려받기", bio.getvalue(), file_name=f"월별추이_{months[0]:%Y%m}-{months[-1]:%Y%m}.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="mt_xlsx")
+    except Exception as e:
+        st.caption(f"엑셀 만들기 실패 — {str(e)[:120]}")
+    st.caption("PC/MO 나누는 방법 — GFA 자사몰: 캠페인 _PC/_MO(utm_campaign) · GFA 외부몰: 업로드 리포트 PC/MO 비중 · "
+               "쇼핑검색: 검색광고 API PC/MO 캠페인 · 카카오모먼트·그 밖의 GA 매체: GA4 기기(데스크톱=PC, 모바일·태블릿=MO) 비중.")
+
+
 def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None, budget=None):
     """채널 성과 — 매체별 노출·클릭·광고비(API) × 구매·매출(GA4) × 월예산(채널믹스)."""
     st.markdown(CP_CSS, unsafe_allow_html=True)
@@ -15393,103 +15763,8 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
                         "'카카오톡 플친' 줄에서 보세요."
                     )
 
-    # ── 집계 ─────────────────────────────────────────────
-    spend = _cp_spend_by_channel(ad_spend, start, end)
-    spend_map = {r["channel"]: r for _, r in spend.iterrows()} if not spend.empty else {}
-    ga_map, _ex_ga, _rc_ga = cp_ga_map_adjusted(ga_daily, mst, start, end)
-    # 기간이 여러 달에 걸치면(최근 30일, 1~8월 직접 지정) 그 달들의 예산을 전부 더한다.
-    # 예전엔 시작일이 속한 한 달 예산만 써서, 8개월 광고비를 1개월 예산으로 나눠 소진율이
-    # 800%처럼 나왔다.
-    _months = []
-    _m = start.replace(day=1)
-    while _m <= end:
-        _months.append(_m)
-        _m = (_m + timedelta(days=32)).replace(day=1)
-    budget_map = {}
-    for _m in _months:
-        for k, v in _cp_month_budget(channel_mix, _m, budget).items():
-            budget_map[k] = budget_map.get(k, 0.0) + float(v or 0)
-    n_months = len(_months)
-
-    # ── 외부몰 구매·매출은 매체가 신고한 값을 쓴다 ───────────────
-    # 외부몰(스마트스토어)로 보낸 광고는 자사몰 GA4에 매출이 아예 안 잡혀서 GA 기준으로는
-    # 늘 0원이다. 광고비만 더해지고 매출이 0이면 '부진'으로 읽히는데, 실제로는 '모르는 것'이다.
-    # 매체 API/리포트가 주는 구매·매출(메타는 purchase, GFA는 구매완료)을 대신 쓴다.
-    # 기준이 GA와 달라 자사몰 숫자와 그대로 더하면 안 되므로 표에 출처를 따로 적는다.
-    _ext_media_perf = {}
-    try:
-        _acd = _acd_latest()
-    except Exception:
-        _acd = None
-    if _acd is not None and not _acd.empty:
-        _a = _acd.copy()
-        _a["_d"] = pd.to_datetime(_a.get("report_date"), errors="coerce").dt.date
-        _a = _a[(_a["_d"] >= start) & (_a["_d"] <= end)]
-        for c in ("conversions", "revenue"):
-            _a[c] = pd.to_numeric(_a.get(c), errors="coerce").fillna(0)
-        # 소재별 성과와 같은 정리를 한다 — 제외 캠페인(마케팅팀 등)을 빼고, 같은 날·같은 광고에
-        # 광고세트별 행이 있으면 예전에 합쳐 저장한 행(adset='')은 안 센다(두 번 세지 않게).
-        if not _a.empty:
-            _a = _a[~_a["creative"].map(_google_campaign_excluded).astype(bool)]
-            if "campaign" in _a.columns:
-                _a = _a[~_a["campaign"].map(_google_campaign_excluded).astype(bool)]
-            if "adset" in _a.columns and not _a.empty:
-                _ad = _a["adset"].fillna("").astype(str).str.strip()
-                _has = (_a.assign(_x=_ad.ne(""))
-                        .groupby(["_d", "channel", "creative"])["_x"].transform("any"))
-                _a = _a[~(_has & _ad.eq(""))]
-        if not _a.empty:
-            _a["_canon"] = _a["channel"].map(_v4_canon_channel)
-            for _c, _sub in _a.groupby("_canon"):
-                _ext_media_perf[_c] = {"conv": float(_sub["conversions"].sum()),
-                                       "rev": float(_sub["revenue"].sum())}
-    # 네이버 쇼핑검색광고(외부몰)는 네이버 광고 시스템의 **구매완료** 전환수·전환매출액
-    try:
-        for _ch, _v in (fetch_naver_shopping_purchase(start, min(end, kst_today())) or {}).items():
-            _ext_media_perf[_v4_canon_channel(_ch)] = dict(_v)
-    except Exception:
-        pass
-
-    recs = []
-    for _, r in mst.iterrows():
-        sc = str(r.get("spend_channel") or "").strip()
-        sp = spend_map.get(sc, {})
-        budget = _media_budget(r, budget_map)
-        try:   # '예산 직접 지정'은 월 단위 값이라 걸친 달 수만큼 곱한다
-            # (외부몰 예산 파일 값은 이미 달마다 더해져 있어 곱하지 않는다)
-            if (float(r.get("budget_override") or 0) > 0
-                    and not _media_budget_is_ext(r, budget_map)):
-                budget *= n_months
-        except Exception:
-            pass
-        g = ga_map.get(r["media"], {"conv": 0.0, "rev": 0.0})
-        cost = float(sp.get("cost_incl_vat", 0) or 0)
-        _scope = r.get("scope", "자사몰")
-        _basis = "GA4"
-        if _scope in NON_GA_SCOPES and float(g["rev"] or 0) <= 0:
-            _mp = _ext_media_perf.get(_v4_canon_channel(sc)) or {}
-            if float(_mp.get("rev", 0) or 0) > 0 or float(_mp.get("conv", 0) or 0) > 0:
-                g = {"conv": float(_mp.get("conv", 0)), "rev": float(_mp.get("rev", 0))}
-                _basis = "매체"
-        recs.append({
-            "구분": _scope, "매체": r["media"],
-            "노출": float(sp.get("impressions", 0) or 0),
-            "클릭": float(sp.get("clicks", 0) or 0),
-            "비용": cost,
-            # 회원가입은 GA4 이벤트(회원가입_신규·sign_up) — 외부몰도 매체 신고값이 없어 GA 그대로
-            "회원가입": float((ga_map.get(r["media"]) or {}).get("su", 0.0) or 0.0),
-            "GA구매": g["conv"], "GA매출": g["rev"],
-            # 외부몰인데 매출이 0이면 ROAS를 0%가 아니라 '—'(모름)으로 둔다.
-            # 스마트스토어는 외부 스크립트를 못 붙여서 메타 픽셀도, GA4도 매출을 못 본다.
-            # 0%로 찍으면 '성과가 없다'로 읽히는데 실제로는 '측정이 안 된다'이다.
-            "GA ROAS": (None if (_scope in NON_GA_SCOPES and float(g["rev"] or 0) <= 0)
-                        else ((g["rev"] / cost * 100) if cost > 0 else None)),
-            "월예산": budget,
-            "예산 소진율": (cost / budget * 100) if budget > 0 else None,
-            "_src": sp.get("source", ""), "_basis": _basis,
-            "_order": _safe_order(r.get("sort_order")),
-        })
-    df = pd.DataFrame(recs)
+    # ── 집계 (월별 추이 화면과 같은 계산) ─────────────────────
+    df, ga_map, _ex_ga, _rc_ga, n_months = _cp_media_frame(ad_spend, ga_daily, mst, channel_mix, budget, start, end)
     # ── 알림·보정 내역 ────────────────────────────────────
     # 예전엔 표 위에 줄줄이 떠서 표가 한참 아래로 밀렸다. 매일 볼 건 표라서, 알림은 표 **아래**
     # 접힌 패널로 모으고 제목에 건수(확인이 필요한 경고는 따로)만 보여준다.
@@ -27036,7 +27311,7 @@ def main():
     page = render_nav()  # ← st.tabs() 대신 사이드바 그룹 네비게이션
 
     # 광고비를 쓰는 화면은 그리기 전에 '오전 이른 수집분'을 한 번 다시 받는다(크리테오 UTC 등).
-    if page in ("채널 퍼널 리포트", "채널 성과", "예산 관리", "소재별 성과"):
+    if page in ("채널 퍼널 리포트", "채널 성과", "예산 관리", "소재별 성과", "월별 추이"):
         if page != "채널 퍼널 리포트":          # 퍼널은 자기 화면에서 받는다
             _fresh = _ensure_spend_fresh()
             if _fresh:
@@ -27090,6 +27365,9 @@ def main():
             T("ad_spend_daily"), T("ga_channel_daily"), T("channel_mix_budget"),
             master=T("media_master"), budget=T("channel_budget"),
         )
+    elif page == "월별 추이":
+        render_monthly_trend_page(T("ad_spend_daily"), T("ga_channel_daily"), T("channel_mix_budget"),
+                                  master=T("media_master"), budget=T("channel_budget"))
     elif page == "예산 관리":
         render_budget_realloc_page(
             T("ad_spend_daily"), T("ga_channel_daily"), T("channel_mix_budget"),
