@@ -15087,9 +15087,12 @@ def _cp_range_for(name, today=None):
     if name == "오늘":
         return today, today
     if name == "이번 달":
-        # 1일 ~ 오늘(2026-12-08 요청: '이번 달'이면 12-1 ~ 12-8). 오늘 GA는 GA4에서 바로 받아 붙고,
-        # 매체 광고비는 동기화된 날(보통 어제)까지만 있어 오늘 ROAS는 참고용이다(화면에 안내).
-        return today.replace(day=1), today
+        # 1일 ~ **어제**(2026-12-09 확인: 12/9에 보면 12/1~12/8). 매체 광고비가 어제까지만 들어오므로
+        # 오늘을 넣으면 오늘 GA 매출만 붙어 ROAS가 부풀어 보인다. 오늘까지 보려면 '오늘'/직접 지정.
+        if today.day == 1:
+            # 1일엔 '이번 달'에 끝난 날이 아직 없다 — 지난달 전체를 보여준다.
+            f = today.replace(day=1); e = f - timedelta(days=1); return e.replace(day=1), e
+        return today.replace(day=1), today - timedelta(days=1)
     if name == "어제":
         e = today - timedelta(days=1); return e, e
     if name == "최근 7일":
