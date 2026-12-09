@@ -15429,11 +15429,11 @@ def _mt_fig(t: pd.DataFrame, title: str, cur_month: date, height: int = 420, com
     fig = go.Figure()
     cd = list(zip(t["광고비"], t["매출"], t["ROAS"].fillna(0), t["구매"]))
     hov = ("<b>%{x}</b><br>광고비 %{customdata[0]:,.0f}원<br>매출 %{customdata[1]:,.0f}원"
-           "<br>ROAS %{customdata[2]:,.0f}%<br>구매 %{customdata[3]:,.0f}건<extra>%{fullData.name} %{y:,.0f}원</extra>")
+           "<br>ROAS %{customdata[2]:,.0f}%<br>구매 %{customdata[3]:,.0f}건<extra>%{fullData.name} %{y:,.1f}백만원</extra>")
     for k in ("PC", "MO", "기기 미구분"):
         if k == "기기 미구분" and float(t[k].sum()) <= 0:
             continue
-        fig.add_bar(x=x, y=t[k], name=f"매출 {k}" if k != "기기 미구분" else "매출 (기기 미구분)",
+        fig.add_bar(x=x, y=t[k] / 1e6, name=f"매출 {k}" if k != "기기 미구분" else "매출 (기기 미구분)",
                     marker=dict(color=MT_COLORS[k], opacity=op), customdata=cd, hovertemplate=hov)
     fig.add_scatter(x=x, y=t["ROAS"], name="ROAS", yaxis="y2", mode="lines+markers+text",
                     line=dict(color=MT_COLORS["ROAS"], width=3, shape="spline", smoothing=0.8),
@@ -15447,12 +15447,16 @@ def _mt_fig(t: pd.DataFrame, title: str, cur_month: date, height: int = 420, com
     fig.add_annotation(xref="paper", x=1, yref="y2", y=OPS_KPI_ROAS_LOW, text=f"기준 {OPS_KPI_ROAS_LOW:.0f}%",
                        showarrow=False, xanchor="right", yanchor="bottom", font=dict(size=10, color="#E4572E"))
     fig.update_layout(
-        title=dict(text=title, font=dict(size=14 if compact else 16)), barmode="stack", height=height,
-        margin=dict(l=10, r=10, t=50 if not compact else 40, b=10), plot_bgcolor="white",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, font=dict(size=11)),
+        title=dict(text=title + ("" if compact else " · 막대 = 매출(백만원) · 선 = ROAS"),
+                   font=dict(size=14 if compact else 16), y=0.98 if not compact else 0.95), barmode="stack", height=height,
+        margin=dict(l=10, r=10, t=70 if not compact else 40, b=40), plot_bgcolor="white",
+        legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="left", x=0, font=dict(size=11),
+                    traceorder="normal"),
+        xaxis=dict(automargin=True, tickfont=dict(size=12 if not compact else 11)),
         showlegend=not compact, hovermode="x unified" if not compact else "closest",
-        yaxis=dict(title=None if compact else "매출(원)", gridcolor="#EEF0F4", tickformat="~s", rangemode="tozero"),
-        yaxis2=dict(title=None if compact else "ROAS(%)", overlaying="y", side="right", showgrid=False,
+        yaxis=dict(title=None if compact else "매출(백만원)", gridcolor="#EEF0F4", tickformat=",.0f",
+                   rangemode="tozero", automargin=True),
+        yaxis2=dict(title=None, overlaying="y", side="right", showgrid=False, automargin=True,
                     range=[0, _rmax], ticksuffix="%"),
         bargap=0.45)
     return fig
