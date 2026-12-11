@@ -15186,12 +15186,16 @@ def _cp_period_bar(prefix: str, src_label: str):
             if not (preset == "직접 지정" and _prev and _sk in st.session_state):
                 st.session_state[_sk], st.session_state[_ek] = d0, d1
             st.session_state[_gk] = _sig
+        # 날짜를 손으로 고치면 조회 기간을 '직접 지정'으로 바꿔 둔다(2026-12-11). 안 그러면 칸은 '이번 달'
+        # 그대로라, 다시 '이번 달'을 눌러도 같은 값을 고른 것이라 아무 일도 안 일어나 고친 날짜가 남았다.
+        def _to_custom(_pk=f"{prefix}_preset"):
+            st.session_state[_pk] = "직접 지정"
         with b2:
-            start = st.date_input("시작일", key=_sk, format="YYYY-MM-DD")
+            start = st.date_input("시작일", key=_sk, format="YYYY-MM-DD", on_change=_to_custom)
         with b3:
             st.markdown('<div class="cp-arrow2">→</div>', unsafe_allow_html=True)
         with b4:
-            end = st.date_input("종료일", key=_ek, format="YYYY-MM-DD")
+            end = st.date_input("종료일", key=_ek, format="YYYY-MM-DD", on_change=_to_custom)
         with b5:
             if st.button("조회", key=f"{prefix}_apply", use_container_width=True):
                 st.cache_data.clear()
