@@ -12655,7 +12655,9 @@ def _gc_kakao_device_scale(ad_creative: pd.DataFrame, d: pd.DataFrame, start: da
                     else pd.Series("", index=a.index[_m])).fillna("")
             _cdv = _cps.map(_kakao_campaign_device)
             cdev = {}
-            if _cdv.isna().any():
+            # 기기 표시 없는 캠페인이 **이 기간에** 있을 때만 느린 기기 보고서를 받는다
+            _ad_d = pd.to_datetime(a.loc[_m, "report_date"], errors="coerce").dt.date
+            if bool((_cdv.isna() & (_ad_d >= start) & (_ad_d <= end)).any()):
                 try:
                     cdev = fetch_kakao_moment_creative_device(start, end) or {}
                 except Exception as e:
@@ -12688,7 +12690,8 @@ def _gc_kakao_device_scale(ad_creative: pd.DataFrame, d: pd.DataFrame, start: da
                     else pd.Series("", index=g.index[_m])).fillna("")
             _gdv = _gcp.map(_kakao_campaign_device)
             gdev = {}
-            if _gdv.isna().any():
+            _g_d = pd.to_datetime(g.loc[_m, "report_date"], errors="coerce").dt.date
+            if bool((_gdv.isna() & (_g_d >= start) & (_g_d <= end)).any()):
                 try:
                     gdev = fetch_ga4_creative_device(start, end, "kakaomoment") or {}
                 except Exception as e:
@@ -22244,6 +22247,13 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
     _busy_pill()
     _mnote = _auto_resync_creative_media(ad_creative, ad_spend)
     _auto_rekey_kakao_creative(ad_creative)
+    try:   # 카카오 소재 캠페인별 다시 받기 진행 상황(한 번만 도는 작업)
+        _kj = _bg_box()["jobs"].get("kakao_creative_rekey")
+        if _kj:
+            st.caption("🔁 카카오 소재 캠페인별 다시 받기(11/1~): "
+                       + ("진행 중" if _kj["state"] == "running" else ("완료" + (f" — {_kj['msg']}" if _kj["msg"] else ""))))
+    except Exception:
+        pass
     if _mnote:
         ad_creative = load_table("ad_creative_daily")
         st.caption("🔄 " + _mnote)
