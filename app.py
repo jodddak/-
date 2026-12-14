@@ -1566,6 +1566,12 @@ def _load_table_uncached(name: str) -> pd.DataFrame:
         keep = ~df["source_medium"].map(_ga_sm_excluded).astype(bool)
         if not keep.all():
             df = df[keep].copy()
+    # 다른 팀 캠페인(마케팅팀·STCO_MKT_데일리 등)은 이미 저장된 소재 행도 읽을 때 걷어낸다
+    if (name == "ad_creative_daily" and df is not None and not df.empty
+            and "campaign" in df.columns):
+        _x = df["campaign"].map(_google_campaign_excluded).astype(bool)
+        if bool(_x.any()):
+            df = df[~_x].copy()
     # 카카오모먼트 API 광고비는 예전에 채널 '카카오'로 저장됐다 → 카카오톡 플친(캐시 업로드)과 섞이지 않게
     if (name == "ad_spend_daily" and df is not None and not df.empty
             and {"source", "channel"} <= set(df.columns)):
@@ -4853,6 +4859,9 @@ def parse_media_report_file(file, vat_included: bool = True) -> pd.DataFrame:
     c_imp = _mr_pick(cols, MEDIA_REPORT_COLS["imp"])
     c_clk = _mr_pick(cols, MEDIA_REPORT_COLS["click"])
     c_cmp = _mr_pick(cols, MEDIA_REPORT_COLS["campaign"])
+    # 다른 팀 캠페인(마케팅팀 STCO_MKT_데일리 등)은 광고비에서 뺀다
+    if c_cmp:
+        df = df[~df[c_cmp].map(_google_campaign_excluded).astype(bool)].reset_index(drop=True)
 
     def num(s):
         return pd.to_numeric(
@@ -4900,6 +4909,9 @@ def parse_media_report_creatives(file, vat_included: bool = True) -> pd.DataFram
     df = _mr_read(file)
     fname = getattr(file, "name", "") or ""
     cols = list(df.columns)
+    _cx = _mr_pick(cols, MEDIA_REPORT_COLS["campaign"])
+    if _cx:   # 다른 팀 캠페인(STCO_MKT_데일리 등)은 소재에서도 뺀다
+        df = df[~df[_cx].map(_google_campaign_excluded).astype(bool)].reset_index(drop=True)
     c_date = _mr_pick(cols, MEDIA_REPORT_COLS["date"])
     c_cre = _mr_pick(cols, MEDIA_REPORT_COLS["creative"])
     # 애드부스트(ADVoost 쇼핑)는 소재가 없고 '애셋 그룹'까지만 있다. 캠페인이 애드부스트면
@@ -10353,7 +10365,8 @@ GOOGLE_ADS_VER_MIN = 18
 # 이름에 아래 단어가 하나라도 들어 있으면 제외한다. 대소문자·공백은 무시.
 # Secrets [google_ads] exclude_campaigns = "테스트,이벤트" 로 **더 추가**할 수 있다
 # (아래 기본 목록은 Secrets를 적어도 항상 함께 적용된다 — 빼먹으면 조용히 섞인다).
-GOOGLE_ADS_EXCLUDE_DEFAULT = "마케팅팀,VIBESHIFT"
+# STCO_MKT_데일리(GFA, 2026-12-09~)는 마케팅팀 캠페인 — 광고비·소재·GA 매출 모두 뺀다(2026-12-14 담당자)
+GOOGLE_ADS_EXCLUDE_DEFAULT = "마케팅팀,VIBESHIFT,STCO_MKT_데일리"
 
 
 def _google_ads_exclude_words() -> list:
@@ -11113,6 +11126,8 @@ def fetch_naver_gfa_spend(start: date, end: date) -> pd.DataFrame:
                     cost = it.get("cost", it.get("salesAmt", it.get("spend")))
                     if day is None or cost is None:
                         continue
+                    if _google_campaign_excluded(it.get("campaignName") or it.get("name")):
+                        continue   # 다른 팀 캠페인(STCO_MKT_데일리 등)
                     rows.append({"report_date": day, "channel": _gfa_channel_of(it),
                                  # GFA 리포트의 '총비용'이 VAT 포함 금액인 것을 실데이터로 확인했다
                                  # (검색광고 salesAmt와 동일). 1.1을 곱하면 10% 부풀려진다.
