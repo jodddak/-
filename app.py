@@ -12441,6 +12441,19 @@ def _creative_frame(rows: list) -> pd.DataFrame:
 KAKAO_API_BASE = "https://apis.moment.kakao.com/openapi/v4"
 
 
+def _kakao_report_get(sess, url, params, tries: int = 6):
+    """카카오 보고서 호출 — 429(5초당 1회 제한)면 기다렸다 다시 부른다. 다른 화면·작업이
+    같은 계정으로 동시에 부르면 바로 429가 나서, 11/1부터 다시 받기가 통째로 실패했다(2026-12-14)."""
+    import time as _t
+    r = None
+    for k in range(tries):
+        r = sess.get(url, params=params, timeout=90)
+        if r.status_code != 429:
+            return r
+        _t.sleep(KAKAO_RATE_LIMIT_SEC * (k + 2))
+    return r
+
+
 def _kakao_list(sess, path: str, params: dict = None) -> list:
     """카카오모먼트 목록 API(캠페인·광고그룹·소재) — 응답이 리스트거나 {content:[...]} 모양."""
     r = sess.get(f"{KAKAO_API_BASE}/{path}", params=params or {}, timeout=60)
@@ -12497,10 +12510,10 @@ def fetch_kakao_moment_creative(start: date, end: date) -> pd.DataFrame:
             if not first:
                 time.sleep(KAKAO_RATE_LIMIT_SEC)
             first = False
-            r = sess.get(f"{KAKAO_API_BASE}/creatives/report", params={
+            r = _kakao_report_get(sess, f"{KAKAO_API_BASE}/creatives/report", {
                 "creativeId": ",".join(ids[i:i + 100]),
                 "start": chunk_start.strftime("%Y%m%d"), "end": chunk_end.strftime("%Y%m%d"),
-                "timeUnit": "DAY", "metricsGroup": "BASIC"}, timeout=90)
+                "timeUnit": "DAY", "metricsGroup": "BASIC"})
             if r.status_code >= 400:
                 raise RuntimeError(f"카카오 소재 보고서 실패({r.status_code}): {r.text[:200]}")
             for d0 in (r.json().get("data") or []):
@@ -12554,10 +12567,10 @@ def fetch_kakao_moment_creative_device(start: date, end: date) -> dict:
             if not first:
                 time.sleep(KAKAO_RATE_LIMIT_SEC)
             first = False
-            r = sess.get(f"{KAKAO_API_BASE}/creatives/report", params={
+            r = _kakao_report_get(sess, f"{KAKAO_API_BASE}/creatives/report", {
                 "creativeId": ",".join(ids[i:i + 100]),
                 "start": cs.strftime("%Y%m%d"), "end": ce.strftime("%Y%m%d"),
-                "dimension": "DEVICE_TYPE", "metricsGroup": "BASIC"}, timeout=90)
+                "dimension": "DEVICE_TYPE", "metricsGroup": "BASIC"})
             if r.status_code >= 400:
                 raise RuntimeError(f"카카오 소재 디바이스 보고서 실패({r.status_code}): {r.text[:200]}")
             for d0 in (r.json().get("data") or []):
@@ -13025,7 +13038,7 @@ def _auto_rekey_kakao_creative(ad_creative: pd.DataFrame):
         _bg_start("kakao_creative_rekey",
                   lambda: sync_ad_creative(ad_creative, only=["카카오모먼트"], unlimited=True,
                                            start=KAKAO_CREATIVE_REKEY_FROM, end=yday),
-                  ["ad_creative_daily"], min_gap=3600)
+                  ["ad_creative_daily"], min_gap=600)
     except Exception:
         pass
 
