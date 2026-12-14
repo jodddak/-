@@ -12740,6 +12740,102 @@ SYNC_TIME_BUDGET_SEC = 600   # 전체 (사실상 제한 없음 — 진짜 멈춤
 SYNC_PER_SOURCE_SEC = 150    # 매체 하나당
 
 
+# ── 화면을 열 때 도는 자동 동기화를 '뒤에서' 돌린다 (2026-12-14) ─────────────────────────
+# 예전엔 새 세션마다 GA4·광고비·소재 GA를 **화면을 그리기 전에** 받느라 첫 화면이 40초씩 걸렸다.
+# 게다가 받아도 새 행이 없으면 저장 시각이 안 바뀌어 '1시간 안에 받음' 판정이 계속 실패 →
+# 세션을 새로 열 때마다 또 받았다. 이제는
+#  · 동기화를 백그라운드 스레드에서 돌리고 화면은 지금 있는 데이터로 바로 그린다.
+#  · 같은 작업은 프로세스 전체에서 한 번만, 마지막 시도 후 min_gap초 안에는 다시 안 한다.
+#  · 끝나면 그 표의 캐시만 비우고(전체 캐시 비우기 X), 열려 있는 화면이 한 번 자동으로 새로 그린다.
+import threading as _bg_threading
+
+
+@st.cache_resource(show_spinner=False)
+def _bg_box() -> dict:
+    return {"lock": _bg_threading.Lock(), "jobs": {}, "table_locks": {}}
+
+
+BG_SYNC_LABELS = {"ga_channel": "GA4 채널", "ad_spend": "매체 광고비", "ad_spend_early": "광고비(오전 재수집)",
+                  "ga_creative": "소재 GA", "ga_creative_topup": "소재 GA 보충", "ad_creative_yday": "어제 소재 실적"}
+
+
+def _bg_start(key: str, fn, tables, min_gap: int = 1800) -> bool:
+    """fn()을 백그라운드에서 한 번 돌린다. 이미 도는 중이거나 min_gap초 안에 시도했으면 건너뛴다."""
+    import time as _t
+    box = _bg_box()
+    with box["lock"]:
+        j = box["jobs"].get(key)
+        if j and (j["state"] == "running" and _t.time() - j["start"] < 1200):
+            return False
+        if j and j["state"] == "done" and _t.time() - j["start"] < min_gap:
+            return False
+        box["jobs"][key] = {"state": "running", "start": _t.time(), "end": None, "msg": ""}
+        tlock = box["table_locks"].setdefault(tables[0] if tables else key, _bg_threading.Lock())
+
+    def _run():
+        msg = ""
+        try:
+            with tlock:                      # 같은 표를 쓰는 작업끼리는 차례로
+                r = fn()
+            if isinstance(r, tuple) and len(r) == 3 and isinstance(r[2], dict) and r[2]:
+                msg = "일부 실패 — " + ", ".join(f"{k}: {str(v)[:50]}" for k, v in r[2].items())
+            elif isinstance(r, tuple) and len(r) == 4 and r[3]:
+                msg = f"실패 — {str(r[3])[:120]}"
+            elif isinstance(r, str) and "실패" in r:
+                msg = r[:150]
+        except Exception as e:
+            msg = f"실패 — {str(e)[:120]}"
+        for tb in tables:
+            try:
+                _load_table_raw.clear(tb)
+            except Exception:
+                pass
+        with box["lock"]:
+            box["jobs"][key].update(state="done", end=_t.time(), msg=msg)
+
+    _bg_threading.Thread(target=_run, daemon=True, name=f"bg_sync_{key}").start()
+    return True
+
+
+def _bg_watch():
+    """동기화가 뒤에서 도는 동안 작은 안내를 띄우고, 끝나면 화면을 한 번 새로 그린다."""
+    import time as _t
+    box = _bg_box()
+    seen = st.session_state.get("_bg_seen", 0.0)
+    jobs = dict(box["jobs"])
+    running = [k for k, j in jobs.items() if j["state"] == "running"]
+    fresh = [k for k, j in jobs.items() if j["state"] == "done" and (j["end"] or 0) > seen]
+    if fresh and not running:
+        st.session_state["_bg_seen"] = _t.time()
+        st.rerun()
+    if running:
+        st.caption("🔄 최신 데이터 받는 중(" + " · ".join(BG_SYNC_LABELS.get(k, k) for k in running) +
+                   ") — 화면은 먼저 띄웠고, 끝나면 자동으로 다시 그립니다.")
+    errs = [f"{BG_SYNC_LABELS.get(k, k)} {jobs[k]['msg']}" for k in jobs
+            if jobs[k]["state"] == "done" and jobs[k]["msg"] and (jobs[k]["end"] or 0) > _t.time() - 3600]
+    if errs and not running:
+        st.caption("⚠️ 자동 동기화: " + " · ".join(errs))
+
+
+def _bg_watch_render():
+    """메인 화면 맨 위에서 부른다. 도는 작업이 있을 때만 4초마다 확인하는 조각을 띄운다."""
+    import time as _t
+    box = _bg_box()
+    seen = st.session_state.get("_bg_seen")
+    if seen is None:
+        st.session_state["_bg_seen"] = seen = _t.time()
+    jobs = dict(box["jobs"])
+    pending = any(j["state"] == "running" for j in jobs.values()) or \
+        any(j["state"] == "done" and (j["end"] or 0) > seen for j in jobs.values())
+    if not pending:
+        st.session_state["_bg_seen"] = _t.time()
+        return
+    if hasattr(st, "fragment"):
+        st.fragment(run_every=4)(_bg_watch)()
+    else:
+        _bg_watch()
+
+
 def _run_bounded(fn, seconds: float):
     """fn()을 제한 시간 안에서만 기다린다. 넘기면 TimeoutError.
 
@@ -12784,13 +12880,9 @@ def _auto_resync_creative_media(ad_creative: pd.DataFrame, ad_spend: pd.DataFram
                 redo.append(label)
         if not redo:
             return ""
-        n, saved, errs = sync_ad_creative(ad_creative, only=redo, start=yday, end=yday)
-        if n:
-            try:
-                _load_table_raw.clear("ad_creative_daily")
-            except Exception:
-                st.cache_data.clear()
-            return f"어제 소재 실적이 광고비보다 모자라 다시 받았습니다 — {', '.join(redo)} ({n:,}행)"
+        _bg_start("ad_creative_yday",
+                  lambda: sync_ad_creative(ad_creative, only=redo, start=yday, end=yday),
+                  ["ad_creative_daily"])
         return ""
     except Exception as _e:
         return ""
@@ -12844,15 +12936,10 @@ def _auto_sync_ga_creative() -> str:
         utm = load_table("utm_channel_map")
         cmap = (build_utm_channel_lookup(utm, include_extra=False)
                 if utm is not None and not utm.empty else {})
-        n, s_, e_, err = _run_bounded(
-            lambda: sync_ga4_creative_daily(cre, cmap, force_full=cre is None or cre.empty), 240)
-        if n:
-            try:
-                _load_table_raw.clear("ga_creative_daily")
-            except Exception:
-                st.cache_data.clear()
-            return f"소재 GA 자동 동기화 {n:,}행 ({s_} ~ {e_})"
-        return f"소재 GA 자동 동기화 실패 — {err}" if err else ""
+        _bg_start("ga_creative",
+                  lambda: sync_ga4_creative_daily(cre, cmap, force_full=cre is None or cre.empty),
+                  ["ga_creative_daily"])
+        return ""
     except Exception as _e:
         return f"소재 GA 자동 동기화 건너뜀 — {str(_e)[:120]}"
 
@@ -12986,6 +13073,12 @@ def _auto_topup_ga_creative(days: int = 4) -> str:
     if _t.time() - box["at"] < 1800:
         return ""
     box["at"] = _t.time()
+    # 화면을 막지 않게 뒤에서 돈다(2026-12-14)
+    _bg_start("ga_creative_topup", lambda: _auto_topup_ga_creative_work(box, days), ["ga_creative_daily"])
+    return ""
+
+
+def _auto_topup_ga_creative_work(box: dict, days: int = 4) -> str:
     try:
         ch = load_table("ga_channel_daily")
         cr = load_table("ga_creative_daily")
@@ -13027,7 +13120,7 @@ def _auto_topup_ga_creative(days: int = 4) -> str:
             fixed.append(f"{d:%m/%d}")
         if fixed:
             try:
-                _load_table_raw.clear()
+                _load_table_raw.clear("ga_creative_daily")
             except Exception:
                 pass
             return "소재 GA 보충: " + ", ".join(fixed)
@@ -13050,10 +13143,7 @@ def _ensure_spend_fresh() -> str:
             if not _synced_within(_gd, 60):
                 _um = load_table("utm_channel_map")
                 _lk = build_utm_channel_lookup(_um) if _um is not None and not _um.empty else {}
-                _n, _s, _e, _err = _run_bounded(lambda: sync_ga4_channel_daily(_gd, _lk),
-                                                SYNC_TIME_BUDGET_SEC)
-                if _n:
-                    st.cache_data.clear()
+                _bg_start("ga_channel", lambda: sync_ga4_channel_daily(_gd, _lk), ["ga_channel_daily"])
         except Exception:
             pass
     if st.session_state.get("fv4_spend_synced"):
@@ -13065,13 +13155,7 @@ def _ensure_spend_fresh() -> str:
                  if k in {lab for lab, _f in AD_SPEND_FETCHERS}]
         if _synced_within(ad_spend, 60, sources=_srcs):
             return ""
-        with st.status("광고비를 매체에서 최신으로 받는 중...", expanded=False) as _stt:
-            n_sp, saved, errs = sync_ad_spend(ad_spend, progress=st.write)
-            _stt.update(label=f"광고비 동기화 완료 ({n_sp:,}행)", state="complete")
-        if n_sp:
-            st.cache_data.clear()
-        if errs:
-            return "광고비 동기화 일부 실패 — " + ", ".join(f"{k}: {str(v)[:60]}" for k, v in errs.items())
+        _bg_start("ad_spend", lambda: sync_ad_spend(ad_spend), ["ad_spend_daily"])
     except Exception as e:
         return f"광고비 동기화 실패 — {str(e)[:120]}"
     return ""
@@ -13111,15 +13195,7 @@ def _auto_resync_early_spend() -> str:
                 labels.append(label)
         if not labels:
             return ""
-        n, saved, errs = _run_bounded(lambda: sync_ad_spend(sp, only=labels), 300)
-        if n:
-            try:
-                _load_table_raw.clear("ad_spend_daily")
-            except Exception:
-                st.cache_data.clear()
-            return "광고비 재동기화(오전 이른 수집분) " + ", ".join(f"{k} {v}행" for k, v in saved.items())
-        if errs:
-            return "광고비 재동기화 실패 — " + "; ".join(f"{k}: {v[:60]}" for k, v in errs.items())
+        _bg_start("ad_spend_early", lambda: sync_ad_spend(sp, only=labels), ["ad_spend_daily"])
         return ""
     except Exception as _e:
         return f"광고비 재동기화 건너뜀 — {str(_e)[:120]}"
@@ -25026,15 +25102,8 @@ def render_ga_channel_funnel_page(
         # 플래그를 먼저 세운다. 동기화가 멈췄을 때 새로고침하면 또 같은 데서 멈추는
         # 무한 로딩을 막기 위함 — 한 번 시도했으면 그걸로 끝내고 화면을 띄운다.
         st.session_state["fv4_synced"] = True
-        try:
-            n, s, e, sync_err = _run_bounded(
-                lambda: sync_ga4_channel_daily(ga_daily, lookup), SYNC_TIME_BUDGET_SEC)
-        except Exception as _e:
-            n, s, e, sync_err = 0, None, None, f"GA4 자동 동기화 건너뜀 — {_e}"
-        if n:
-            st.cache_data.clear()
-            ga_daily = load_table("ga_channel_daily")
-            sync_note = f"GA4 자동 동기화 {n:,}행 ({s} ~ {e})"
+        _gd0 = ga_daily
+        _bg_start("ga_channel", lambda: sync_ga4_channel_daily(_gd0, lookup), ["ga_channel_daily"])
     _cre_note = _auto_sync_ga_creative()
     if _cre_note:
         sync_note = (sync_note + " · " if sync_note else "") + _cre_note
@@ -25048,19 +25117,8 @@ def render_ga_channel_funnel_page(
         st.session_state["fv4_spend_synced"] = True   # 매체 전부 1시간 안에 받음 — 다시 안 받는다
     if "fv4_spend_synced" not in st.session_state:
         st.session_state["fv4_spend_synced"] = True
-        # 매체를 하나씩 받으면서 어디까지 왔는지 보여준다. 예전엔 아무 표시가 없어서
-        # 받는 중인지 멈춘 건지 구분이 안 됐다(형이 본 '무한 로딩').
-        with st.status("광고비를 매체에서 받는 중...", expanded=True) as _stt:
-            try:
-                n_sp, saved, spend_errors = sync_ad_spend(ad_spend, progress=st.write)
-                _stt.update(label=f"광고비 동기화 완료 ({n_sp:,}행)", state="complete")
-            except Exception as _e:
-                n_sp, saved, spend_errors = 0, {}, {"광고비": str(_e)[:200]}
-                _stt.update(label="광고비 동기화 실패", state="error")
-        if n_sp:
-            st.cache_data.clear()
-            ad_spend = load_table("ad_spend_daily")
-            spend_sync_note = "광고비 동기화 " + ", ".join(f"{k} {v}행" for k, v in saved.items())
+        _sp0 = ad_spend
+        _bg_start("ad_spend", lambda: sync_ad_spend(_sp0), ["ad_spend_daily"])
 
     # GA4 API로 받은 데이터가 있으면 그걸 우선 쓰고, 없으면 기존 엑셀 업로드분으로 폴백한다.
     ga_source_label = "GA4 API(자동)"
@@ -27317,6 +27375,10 @@ def main():
     to_date(monthly, "report_month")
 
     page = render_nav()  # ← st.tabs() 대신 사이드바 그룹 네비게이션
+    try:
+        _bg_watch_render()      # 뒤에서 도는 자동 동기화 안내 · 끝나면 자동 다시 그리기
+    except Exception:
+        pass
 
     # 광고비를 쓰는 화면은 그리기 전에 '오전 이른 수집분'을 한 번 다시 받는다(크리테오 UTC 등).
     if page in ("채널 퍼널 리포트", "채널 성과", "예산 관리", "소재별 성과", "월별 추이"):
