@@ -27328,7 +27328,27 @@ def _inject_ui_zoom():
     )
 
 
+_PERF = []
+
+
+def _perf(label: str):
+    """주소 끝에 ?perf=1을 붙이면 단계별 걸린 시간을 화면 맨 아래에 보여준다(속도 점검용)."""
+    import time as _t
+    _PERF.append((label, _t.perf_counter()))
+
+
+def _perf_show():
+    try:
+        if str(st.query_params.get("perf", "")) != "1" or len(_PERF) < 2:
+            return
+        parts = [f"{_PERF[i][0]} {(_PERF[i][1] - _PERF[i - 1][1]):.2f}s" for i in range(1, len(_PERF))]
+        st.caption("⏱ " + " · ".join(parts) + f" · 합계 {(_PERF[-1][1] - _PERF[0][1]):.2f}s")
+    except Exception:
+        pass
+
+
 def main():
+    _PERF.clear(); _perf("시작")
     _lt_memo_reset()   # 실행마다 표를 새로 한 번씩만 읽는다
     if not _auth_gate():   # 로그인 전이면 로그인 화면만 보여준다
         return
@@ -27354,6 +27374,7 @@ def main():
     else:
         render_sidebar_brand()
     render_auth_sidebar()
+    _perf("로그인·사이드바")
 
     # 어느 페이지를 보든 모든 테이블을 다 불러오면 화면 전환·정렬·날짜 변경 같은 사소한 조작마다
     # 수십 번의 DB 왕복이 생긴다(Streamlit은 조작할 때마다 스크립트를 처음부터 다시 실행한다).
@@ -27374,7 +27395,9 @@ def main():
     to_date(weekly, "week_start"); to_date(weekly, "week_end")
     to_date(monthly, "report_month")
 
+    _perf("기본 표")
     page = render_nav()  # ← st.tabs() 대신 사이드바 그룹 네비게이션
+    _perf("메뉴")
     try:
         _bg_watch_render()      # 뒤에서 도는 자동 동기화 안내 · 끝나면 자동 다시 그리기
     except Exception:
@@ -27392,6 +27415,7 @@ def main():
         _ga_note = _auto_topup_ga_creative()
         if _ga_note and "실패" in _ga_note:
             st.caption("⚠️ " + _ga_note)
+    _perf("자동 동기화 확인")
 
     # 종합·매체별·운영 코멘트도 다른 화면처럼 GA4 API 데이터를 쓴다(없을 때만 옛 엑셀 업로드분).
     # 예전엔 이 세 화면만 엑셀 표(ga_channel_inflow)를 읽어서, 엑셀을 안 올린 최근 기간은
@@ -27476,4 +27500,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+    _perf("화면")
+    _perf_show()
 
