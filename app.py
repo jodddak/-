@@ -16060,69 +16060,92 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
         + ('<input type="checkbox" class="cp-chkall" title="전체 선택">' if h == "구분" else "")
         + f'{h}<span class="cp-ar">&#8645;</span></th>'
         for h in heads)
-    # GFA_자사몰은 합계 줄 아래에 PC / MO 하위 줄을 붙인다 (예산은 합계 줄에만).
-    _gfa_subs, _gfa_approx = {}, False
+    # 하위 줄(PC/MO · 신규/리타겟)은 매체마다 API를 따로 부른다. 예전엔 하나씩 차례로 불러
+    # 30분마다 첫 화면이 90초씩 걸렸다(2026-12-14). 이제 한꺼번에 동시에 부른다.
+    from concurrent.futures import ThreadPoolExecutor as _TPE
     try:
-        _gp = view[view["매체"] == GFA_OWN_MEDIA]
-        if not _gp.empty:
-            _subs = _cp_gfa_device_split(mst, _gp.iloc[0].to_dict(), start, end)
-            if _subs:
-                _gfa_subs[GFA_OWN_MEDIA] = _subs
-                _gfa_approx = any(s.get("_approx") for s in _subs)
-    except Exception as _e:
-        st.caption(f"GFA PC/MO 하위 줄을 못 만들었습니다 — {str(_e)[:120]}")
-    # 카카오모먼트도 PC/MO로 펼친다(카카오 API DEVICE_TYPE + GA4 기기, 2026-11-23 요청)
-    try:
-        _gk = view[view["매체"] == KAKAO_MOMENT_CHANNEL]
-        if not _gk.empty:
-            _ks = _cp_kakao_device_split(mst, _gk.iloc[0].to_dict(), start, min(end, kst_today()))
-            if _ks:
-                _gfa_subs[KAKAO_MOMENT_CHANNEL] = _ks
-    except Exception as _e:
-        st.caption(f"카카오모먼트 PC/MO 하위 줄을 못 만들었습니다 — {str(_e)[:200]}")
-    # 네이버 쇼핑검색광고도 PC/MO로 펼친다(검색광고 API 캠페인 '- PC'·'- MO', 2026-11-20 요청)
-    try:
-        _gs = view[view["매체"] == "네이버 쇼핑검색광고"]
-        if not _gs.empty:
-            _ss2 = _cp_shopping_device_split(_gs.iloc[0].to_dict(), start, min(end, kst_today()))
-            if _ss2:
-                _gfa_subs["네이버 쇼핑검색광고"] = _ss2
-    except Exception as _e:
-        st.caption(f"쇼핑검색 PC/MO 하위 줄을 못 만들었습니다 — {str(_e)[:120]}")
-    # GFA_외부몰도 자사몰처럼 PC/MO · 신규/리타겟으로 펼친다(업로드한 GFA 리포트 기준)
-    try:
-        _ge = view[view["매체"] == GFA_EXT_MEDIA]
-        if not _ge.empty:
-            _es = _cp_ext_report_split(_ge.iloc[0].to_dict(), "dev", start, end)
-            if _es:
-                _gfa_subs[GFA_EXT_MEDIA] = _es
-    except Exception as _e:
-        st.caption(f"GFA 외부몰 PC/MO 하위 줄을 못 만들었습니다 — {str(_e)[:120]}")
-    # 신규/리타겟 하위 줄 — GFA_자사몰 · GFA_애드부스트 · 메타
-    _seg_subs = {}
+        from streamlit.runtime.scriptrunner import add_script_run_ctx as _arc, get_script_run_ctx as _grc
+        _ctx = _grc()
+    except Exception:
+        _arc, _ctx = None, None
+
+    def _row_of(name):
+        _v = view[view["매체"] == name]
+        return None if _v.empty else _v.iloc[0].to_dict()
+
+    _jobs = {}
+    _r = _row_of(GFA_OWN_MEDIA)
+    if _r:
+        _jobs[("dev", GFA_OWN_MEDIA)] = (lambda r=_r: _cp_gfa_device_split(mst, r, start, end), "GFA PC/MO")
+    _r = _row_of(KAKAO_MOMENT_CHANNEL)
+    if _r:
+        _jobs[("dev", KAKAO_MOMENT_CHANNEL)] = (
+            lambda r=_r: _cp_kakao_device_split(mst, r, start, min(end, kst_today())), "카카오모먼트 PC/MO")
+    _r = _row_of("네이버 쇼핑검색광고")
+    if _r:
+        _jobs[("dev", "네이버 쇼핑검색광고")] = (
+            lambda r=_r: _cp_shopping_device_split(r, start, min(end, kst_today())), "쇼핑검색 PC/MO")
+    _r = _row_of(GFA_EXT_MEDIA)
+    if _r:
+        _jobs[("dev", GFA_EXT_MEDIA)] = (lambda r=_r: _cp_ext_report_split(r, "dev", start, end), "GFA 외부몰 PC/MO")
+        _jobs[("seg", GFA_EXT_MEDIA)] = (lambda r=_r: _cp_ext_report_split(r, "seg", start, end),
+                                         "GFA 외부몰 신규/리타겟")
     for _sm in list(CP_SEG_MEDIA) + list(CP_SEG_CUSTOM):
-        try:
-            _sp = view[view["매체"] == _sm]
-            if not _sp.empty:
-                _ss = _cp_seg_split(mst, _sp.iloc[0].to_dict(), _sm, start, end)
-                if _ss:
-                    _seg_subs[_sm] = _ss
-                    _cust = CP_SEG_CUSTOM.get(_sm)
-                    if _cust and not any((x.get("비용") or 0) > 0 for x in _ss
-                                         if x["매체"] in [n for n, _ in _cust[1]]):
-                        st.caption(f"⚠️ {_sm} {_cust[0]} 광고비를 못 나눴습니다 — 받은 묶음 이름: "
-                                   f"{st.session_state.get(f'cp_seg_names_{_sm}')} · 응답 키: "
-                                   f"{st.session_state.get('cp_criteo_adset_keys')}")
-        except Exception as _e:
-            st.caption(f"{_sm} 신규/리타겟 하위 줄을 못 만들었습니다 — {str(_e)[:120]}")
-    try:
-        _ge = view[view["매체"] == GFA_EXT_MEDIA]
-        if not _ge.empty:
-            _es = _cp_ext_report_split(_ge.iloc[0].to_dict(), "seg", start, end)
-            if _es:
-                _seg_subs[GFA_EXT_MEDIA] = _es
-    except Exception as _e:
-        st.caption(f"GFA 외부몰 신규/리타겟 하위 줄을 못 만들었습니다 — {str(_e)[:120]}")
+        _r = _row_of(_sm)
+        if _r:
+            _jobs[("seg", _sm)] = (lambda r=_r, m=_sm: _cp_seg_split(mst, r, m, start, end), f"{_sm} 신규/리타겟")
+
+    def _wrap(fn):
+        # 스레드에도 화면 컨텍스트를 붙여야 캐시·세션 값(st.session_state)이 그대로 동작한다
+        def _w():
+            if _arc and _ctx:
+                try:
+                    import threading as _th
+                    _arc(_th.current_thread(), _ctx)
+                except Exception:
+                    pass
+            return fn()
+        return _w
+
+    _res = {}
+    with _TPE(max_workers=max(1, min(8, len(_jobs)))) as _ex:
+        _futs = {}
+        for k, (fn, _lab) in _jobs.items():
+            _futs[k] = _ex.submit(_wrap(fn))
+        for k, fut in _futs.items():
+            try:
+                _res[k] = fut.result(timeout=180)
+            except Exception as _e:
+                _res[k] = _e
+
+    _gfa_subs, _gfa_approx = {}, False
+    for (kind, name), v in _res.items():
+        if kind != "dev":
+            continue
+        if isinstance(v, Exception):
+            st.caption(f"{_jobs[(kind, name)][1]} 하위 줄을 못 만들었습니다 — {str(v)[:150]}")
+            continue
+        if v:
+            _gfa_subs[name] = v
+            if name == GFA_OWN_MEDIA:
+                _gfa_approx = any(s.get("_approx") for s in v)
+    # 신규/리타겟 하위 줄 — GFA_자사몰 · GFA_애드부스트 · 메타 (+ GFA 외부몰)
+    _seg_subs = {}
+    for _sm in list(CP_SEG_MEDIA) + list(CP_SEG_CUSTOM) + [GFA_EXT_MEDIA]:
+        v = _res.get(("seg", _sm))
+        if v is None:
+            continue
+        if isinstance(v, Exception):
+            st.caption(f"{_sm} 신규/리타겟 하위 줄을 못 만들었습니다 — {str(v)[:120]}")
+            continue
+        if v:
+            _seg_subs[_sm] = v
+            _cust = CP_SEG_CUSTOM.get(_sm)
+            if _cust and not any((x.get("비용") or 0) > 0 for x in v
+                                 if x["매체"] in [n for n, _ in _cust[1]]):
+                st.caption(f"⚠️ {_sm} {_cust[0]} 광고비를 못 나눴습니다 — 받은 묶음 이름: "
+                           f"{st.session_state.get(f'cp_seg_names_{_sm}')} · 응답 키: "
+                           f"{st.session_state.get('cp_criteo_adset_keys')}")
 
     def _sub_rows_html(parent_name, subs, kind="dev"):
         mute = '<span class="cp-mute">—</span>'
