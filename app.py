@@ -22684,6 +22684,20 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
     # (260909_텐셀플루이드셔츠 — 광고 관리자엔 켜져 있는데 대시보드엔 없음).
     # 광고 목록에서 켜진 광고를 찾아, 그 광고세트에 실적 행이 없으면 0으로 넣는다.
     ad_creative = _gc_add_zero_live_ads(ad_creative, start, end, status_snapshot=_status_map)
+    # 카카오모먼트 PC/MO를 골랐으면 다른 기기 캠페인(_MO/_PC) 줄은 아예 뺀다 — 0으로만 줄이면
+    # 켜진 광고 0원 줄이 남아 PC 탭에 MO 소재가 겹쳐 보이고, 그 그룹이 켜진 것처럼 버튼이 떴다.
+    if _gc_kdev:
+        try:
+            if ad_creative is not None and not ad_creative.empty and "campaign" in ad_creative.columns:
+                _ko = ((ad_creative["channel"].map(_gc_channel) == KAKAO_MOMENT_CHANNEL)
+                       & ad_creative["campaign"].map(lambda c: _kakao_campaign_device(c) not in (None, _gc_kdev)))
+                ad_creative = ad_creative[~_ko]
+            if d is not None and not d.empty and "campaign" in d.columns:
+                _kg = (d["source_medium"].astype(str).str.lower().str.contains("kakaomoment", na=False)
+                       & d["campaign"].map(lambda c: _kakao_campaign_device(c) not in (None, _gc_kdev)))
+                d = d[~_kg]
+        except Exception:
+            pass
     _api_map = _gc_api_by_key(ad_creative, start, end)            # 매체 API
     # Old rows cannot be split accurately after ingestion has lost campaign identity.
     if ad_creative is not None and not ad_creative.empty and "source" in ad_creative.columns:
