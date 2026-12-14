@@ -15690,7 +15690,7 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
     _rstep = 50 if _rmax <= 400 else (100 if _rmax <= 1000 else (200 if _rmax <= 2000 else 500))
     # 큰 화면은 ROAS 선을 위쪽 띠(0%가 높이의 절반쯤)에 그려 막대·숫자와 덜 겹치게 한다
     _rtop = max(_roas + [OPS_KPI_ROAS_LOW])
-    _r_rng = ([-_rtop * 1.0, _rtop * 1.22] if (not compact and n <= 12) else [0, _rmax])
+    _r_rng = ([-_rtop * 1.0, _rtop * 1.4] if not compact else [0, _rmax])
     _r_ticks = [v for v in range(0, int(_r_rng[1]) + 1, _rstep)]
     # 기준선(사내 ROAS 기준)
     fig.add_shape(type="line", xref="paper", x0=0, x1=1, yref="y2", y0=OPS_KPI_ROAS_LOW, y1=OPS_KPI_ROAS_LOW,
@@ -15711,10 +15711,8 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
     # 최고 ROAS 말풍선 — 그 막대의 숫자 위에 얹는다(선·숫자와 안 겹치게)
     if not compact and len(_roas) >= 3:
         _bi = max((i for i, v in enumerate(t["ROAS"]) if v is not None and v == v), key=lambda i: t["ROAS"].iloc[i])
-        _lab_on = n <= 12 and _bar_top[_bi] > 0
-        fig.add_annotation(x=x[_bi], y=(_bar_top[_bi] if _lab_on else t["ROAS"].iloc[_bi]),
-                           yref=("y" if _lab_on else "y2"), yanchor="bottom",
-                           yshift=(46 if _lab_on else 14), showarrow=False,
+        fig.add_annotation(x=x[_bi], y=t["ROAS"].iloc[_bi], yref="y2", yanchor="bottom",
+                           yshift=12, showarrow=False,
                            text=f"<b>최고 ROAS {t['ROAS'].iloc[_bi]:,.0f}%</b>",
                            font=dict(size=12, color="white", family=FONT),
                            bgcolor=BLUE, bordercolor=BLUE, borderpad=6, borderwidth=1)
@@ -15723,10 +15721,10 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
                          f"<br><span style='font-size:12px;color:{SUB}'>막대 = 매출(원, PC·MO) · 선 = ROAS</span>")),
                    font=dict(size=15 if compact else 19, color=INK, family=FONT),
                    x=0.5 if not compact else 0, xanchor="center" if not compact else "left",
-                   y=0.97 if not compact else 0.95),
-        barmode="stack", height=height + (100 if not compact else 0), barcornerradius=6,
+                   y=0.97 if not compact else 0.95, yref="container"),
+        barmode="stack", height=height + (160 if not compact else 0), barcornerradius=6,
         font=dict(family=FONT, color=SUB),
-        margin=dict(l=10, r=10, t=92 if not compact else 40, b=10), plot_bgcolor="white", paper_bgcolor="white",
+        margin=dict(l=10, r=10, t=110 if not compact else 40, b=10), plot_bgcolor="white", paper_bgcolor="white",
         legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="center", x=0.5,
                     font=dict(size=12, color=INK, family=FONT), traceorder="normal", itemsizing="constant",
                     entrywidth=130, entrywidthmode="pixels"),
