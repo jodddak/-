@@ -1534,6 +1534,13 @@ def load_table(name: str) -> pd.DataFrame:
     return hit.copy() if hit is not None else hit
 
 
+# GFA 'STCO_자사몰_윈터페스티벌_MO'의 '261201_플란넬셔츠v1'은 실제로 울40 브러시드수트 광고다
+# (12/03 시작, UTM=261203_울40브러시드수트·윈터페스티벌_전환_MO, 매체 구매 20·3건 = GA 18·2건) — 2026-12-14
+AD_CREATIVE_NAME_FIX = {
+    ("STCO_자사몰_윈터페스티벌_MO", "261201_플란넬셔츠v1"): "261203_울40브러시드수트",
+}
+
+
 def _load_table_uncached(name: str) -> pd.DataFrame:
     """테이블을 읽되, GA 표에서는 **다른 팀 소스를 통째로 걷어낸다.**
 
@@ -1566,6 +1573,16 @@ def _load_table_uncached(name: str) -> pd.DataFrame:
         keep = ~df["source_medium"].map(_ga_sm_excluded).astype(bool)
         if not keep.all():
             df = df[keep].copy()
+    # 매체 관리자에 소재 이름을 잘못 적은 광고 — UTM(GA)은 맞는 이름이라 광고비와 매출이 따로 놀았다.
+    # (캠페인, 매체 소재명) → GA UTM 소재명으로 바꿔 읽는다. 다른 캠페인의 같은 이름은 건드리지 않는다.
+    if (name == "ad_creative_daily" and df is not None and not df.empty
+            and {"campaign", "creative"} <= set(df.columns)):
+        for (_cp, _old), _new in AD_CREATIVE_NAME_FIX.items():
+            _m = ((df["campaign"].astype(str).str.strip() == _cp)
+                  & (df["creative"].astype(str).str.strip() == _old))
+            if bool(_m.any()):
+                df = df.copy()
+                df.loc[_m, "creative"] = _new
     # 다른 팀 캠페인(마케팅팀·STCO_MKT_데일리 등)은 이미 저장된 소재 행도 읽을 때 걷어낸다
     if (name == "ad_creative_daily" and df is not None and not df.empty
             and "campaign" in df.columns):
