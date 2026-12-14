@@ -25091,6 +25091,7 @@ def render_ga_channel_funnel_page(
     가져와 채널명을 정규화(_v4_canon_channel)해서 한 줄에 놓는다."""
     st.markdown(FUNNEL_V4_CSS, unsafe_allow_html=True)
 
+    _perf("퍼널:GA연동 전")
     # ── GA4 자동 연동 ── 엑셀 업로드 없이, 페이지를 열 때 저장된 마지막 날짜 이후만 받아 채운다.
     # (Streamlit Community Cloud는 크론을 못 돌리므로 '열 때 자동 동기화'가 가장 현실적이다.)
     ga_daily = ga_daily if ga_daily is not None else pd.DataFrame()
@@ -25162,6 +25163,7 @@ def render_ga_channel_funnel_page(
             st.cache_data.clear()
             st.rerun()
 
+    _perf("퍼널:설정패널 전")
     # ── 설정·진단 패널 ──────────────────────────────────────────────────
     # 예전엔 이것들이 데이터보다 위에 있었다. 매일 보는 건 숫자인데 토큰 발급·진단 같은
     # 가끔 쓰는 도구가 화면 위를 차지해서, 볼 때마다 스크롤을 내려야 했다.
@@ -25329,6 +25331,7 @@ def render_ga_channel_funnel_page(
     prev_end = start - timedelta(days=1)
     prev_start = prev_end - timedelta(days=span - 1)
 
+    _perf("퍼널:집계 전")
     # ── 집계 ──
     gci = pd.DataFrame()
     if not ga_channel_inflow.empty:
@@ -25344,6 +25347,7 @@ def render_ga_channel_funnel_page(
     new_now, new_prev = _sum(fg, "new_users"), _sum(pg, "new_users")
     ret_now, ret_prev = _sum(fg, "returning_users"), _sum(pg, "returning_users")
 
+    _perf("퍼널:방문자 전")
     # ── 방문자 수는 '소스별 합계'가 아니라 GA4에 기간을 통째로 물어본 값을 쓴다 ──
     # 소스/매체별 사용자수를 더하면 한 사람이 여러 경로로 들어온 만큼 중복해서 세어진다
     # (9/1: 합계 8,188명 vs GA4 실제 7,330명). 매체별 표는 매체끼리 비교하는 용도라
@@ -25502,6 +25506,7 @@ def render_ga_channel_funnel_page(
     new_df = _build(aud_new, "new_users")
     re_df = _build(aud_re, "returning_users")
 
+    _perf("퍼널:액션 전")
     # ── 액션 신호 ──
     signals = []
     pool = new_df if not new_df.empty else re_df
@@ -25562,6 +25567,7 @@ def render_ga_channel_funnel_page(
 
     render_ga4_signup_check(start, end)
 
+    _perf("퍼널:어제대비 전")
     # ── 어제 대비 달라진 것 ── 스냅샷이 아니라 '변화'를 먼저 보여준다.
     daily_ch = _loop_daily_by_channel(gci)
     change_logs = _loop_change_log(
@@ -25612,6 +25618,7 @@ def render_ga_channel_funnel_page(
     mode = st.session_state["fv4_mode"]
     is_new = mode == "신규 고객 발굴"
 
+    _perf("퍼널:KPI 전")
     # ── KPI 스트립 ── 목적축(신규 발굴 / 매출 확보)에 따라 세우는 숫자가 달라진다.
     # 두 탭이 같은 KPI를 보여주면 탭을 나눈 의미가 없다 — 신규는 '얼마나 데려왔나',
     # 매출 확보는 '있던 사람이 얼마나 다시 샀나'가 판단 기준이다.
@@ -25684,6 +25691,7 @@ def render_ga_channel_funnel_page(
                    "세어지므로 GA4 보고서의 '총 사용자'보다 큽니다. (GA4 연동이 되면 실제 "
                    "사람 수로 자동 교체됩니다)")
 
+    _perf("퍼널:목적별 전")
     # ── 목적별 퍼널 (토글) ──
     # 이 화면은 대행사 리포트를 쓰지 않는다 — 매체 API(노출·클릭·광고비)와 GA4(사용자·가입·구매·매출)만
     # 본다. 둘 다 매일 자동으로 들어오므로 사람이 파일을 올리지 않아도 최신 상태가 유지된다.
@@ -25950,6 +25958,7 @@ def render_ga_channel_funnel_page(
                     reason += f" · 광고비가 {FUNNEL_MIN_SPEND:,}원 미만이라 판단 보류"
                 st.markdown(f"**{ch} → {label}**  \n{reason}")
 
+    _perf("퍼널:NBA 전")
     # ── NEXT BEST ACTION (목적축별 · 매체 전부) ──
     st.markdown(CP_CSS + _v4_actions_html(media, spend_map, is_new, start, end),
                 unsafe_allow_html=True)
@@ -25961,6 +25970,7 @@ def render_ga_channel_funnel_page(
         unsafe_allow_html=True,
     )
 
+    _perf("퍼널:의사결정 전")
     # ── 의사결정 기록 & 회고 ──
     # 대시보드를 보고 내린 결정을 남겨두면, 다음에 열었을 때 그 결정이 먹혔는지 자동으로
     # 되짚어준다. 이게 있어야 '보기만 하는 대시보드'가 아니라 루프가 닫힌다.
