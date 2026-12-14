@@ -12418,7 +12418,10 @@ def _creative_frame(rows: list) -> pd.DataFrame:
     if "adset" not in out.columns:
         out["adset"] = ""
     out["adset"] = out["adset"].fillna("").astype(str).str.strip()
-    _protect = (out["source"].isin(["media_report", "meta_api", "criteo_api"])
+    # 카카오모먼트도 캠페인까지 키에 넣는다 — 윈터페스티벌 _PC/_MO 캠페인이 같은 광고그룹 이름
+    # (방문자180일_윈터3)·같은 소재명을 써서, 그룹 이름만으로 저장하면 PC·MO 실적이 한 줄로
+    # 합쳐지고 캠페인은 광고비 큰 쪽 이름이 붙었다(PC 소프트터틀넥 숫자가 관리자와 다름, 2026-12-14).
+    _protect = (out["source"].isin(["media_report", "meta_api", "criteo_api", "kakao_api"])
                 & ~out["adset"].map(_precise_creative_key)
                 # 크리테오는 광고세트를 받은 줄만(예전 방식 줄은 빈 값 그대로)
                 & ((out["source"] != "criteo_api") | (out["adset"] != "")))
@@ -12864,7 +12867,8 @@ def _bg_box() -> dict:
 
 
 BG_SYNC_LABELS = {"ga_channel": "GA4 채널", "ad_spend": "매체 광고비", "ad_spend_early": "광고비(오전 재수집)",
-                  "ga_creative": "소재 GA", "ga_creative_topup": "소재 GA 보충", "ad_creative_yday": "어제 소재 실적"}
+                  "ga_creative": "소재 GA", "ga_creative_topup": "소재 GA 보충", "ad_creative_yday": "어제 소재 실적",
+                  "kakao_creative_rekey": "카카오 소재(캠페인별) 다시 받기"}
 
 
 def _bg_start(key: str, fn, tables, min_gap: int = 1800) -> bool:
@@ -12994,6 +12998,33 @@ def _auto_resync_creative_media(ad_creative: pd.DataFrame, ad_spend: pd.DataFram
         return ""
     except Exception as _e:
         return ""
+
+
+KAKAO_CREATIVE_REKEY_FROM = date(2026, 11, 1)
+
+
+def _auto_rekey_kakao_creative(ad_creative: pd.DataFrame):
+    """카카오 소재 실적이 옛 방식(광고그룹 이름만 키)으로 저장된 줄이 남아 있으면, 11/1부터
+    새 방식(캠페인+광고그룹)으로 뒤에서 한 번 다시 받는다. 저장되면 옛 줄은 같은 기간 정리로
+    지워지므로, 다 바뀐 뒤에는 다시 돌지 않는다."""
+    try:
+        if ad_creative is None or ad_creative.empty or not {"source", "adset"} <= set(ad_creative.columns):
+            return
+        a = ad_creative[ad_creative["source"].astype(str) == "kakao_api"]
+        if a.empty:
+            return
+        _d = pd.to_datetime(a["report_date"], errors="coerce").dt.date
+        old = a[(_d >= KAKAO_CREATIVE_REKEY_FROM)
+                & ~a["adset"].fillna("").astype(str).map(_precise_creative_key)]
+        if old.empty:
+            return
+        yday = kst_today() - timedelta(days=1)
+        _bg_start("kakao_creative_rekey",
+                  lambda: sync_ad_creative(ad_creative, only=["카카오모먼트"], unlimited=True,
+                                           start=KAKAO_CREATIVE_REKEY_FROM, end=yday),
+                  ["ad_creative_daily"], min_gap=3600)
+    except Exception:
+        pass
 
 
 def _auto_sync_ga_creative() -> str:
@@ -22212,6 +22243,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
         st.caption("⚠️ " + _cre_note)
     _busy_pill()
     _mnote = _auto_resync_creative_media(ad_creative, ad_spend)
+    _auto_rekey_kakao_creative(ad_creative)
     if _mnote:
         ad_creative = load_table("ad_creative_daily")
         st.caption("🔄 " + _mnote)
