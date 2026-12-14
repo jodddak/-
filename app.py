@@ -15613,27 +15613,28 @@ def _mt_month_rows(ad_spend, ga_daily, mst, channel_mix, budget, ms: date, me: d
     return pd.DataFrame(recs)
 
 
-def _mt_data(ad_spend, ga_daily, mst, channel_mix, budget, months: list, last: date) -> pd.DataFrame:
-    """달마다 계산한 결과를 세션에 보관한다(지난 달은 안 바뀌므로 다시 안 돈다)."""
+def _mt_data(ad_spend, ga_daily, mst, channel_mix, budget, buckets: list) -> pd.DataFrame:
+    """기간 묶음(bs~be)마다 계산한 결과를 세션에 보관한다(지난 기간은 안 바뀌므로 다시 안 돈다).
+    결과의 'month' 열 = 그 묶음의 시작일(연·월·주·일 공통 키)."""
     sig = (len(ad_spend) if ad_spend is not None else 0, len(ga_daily) if ga_daily is not None else 0)
     store = st.session_state.setdefault("_mt_cache", {})
     frames = []
     prog = None
-    _me = lambda m: min((m.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1), last)
-    todo = [m for m in months if (m, _me(m), sig) not in store]
-    for i, m in enumerate(months):
-        me = min((m.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1), last)
-        key = (m, me, sig)
+    todo = [b for b in buckets if (b[0], b[1], sig) not in store]
+    done = 0
+    for bs, be in buckets:
+        key = (bs, be, sig)
         if key not in store:
             if prog is None and len(todo) > 1:
-                prog = st.progress(0.0, text="달마다 채널 성과와 같은 방식으로 계산하는 중…")
+                prog = st.progress(0.0, text="기간마다 채널 성과와 같은 방식으로 계산하는 중…")
             try:
-                store[key] = _mt_month_rows(ad_spend, ga_daily, mst, channel_mix, budget, m, me)
+                store[key] = _mt_month_rows(ad_spend, ga_daily, mst, channel_mix, budget, bs, be)
             except Exception as e:
-                st.caption(f"⚠️ {m:%Y-%m} 계산 실패 — {str(e)[:150]}")
+                st.caption(f"⚠️ {bs}~{be} 계산 실패 — {str(e)[:150]}")
                 store[key] = pd.DataFrame()
+            done += 1
             if prog is not None:
-                prog.progress((i + 1) / len(months), text=f"{m:%Y년 %m월} 계산 완료")
+                prog.progress(done / len(todo), text=f"{bs:%Y-%m-%d}~{be:%m-%d} 계산 완료 ({done}/{len(todo)})")
         frames.append(store[key])
     if prog is not None:
         prog.empty()
@@ -15653,26 +15654,27 @@ def _mt_total(d: pd.DataFrame) -> pd.DataFrame:
     return out.reset_index()
 
 
-def _mt_fig(t: pd.DataFrame, title: str, cur_month: date, height: int = 420, compact: bool = False):
+def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: int = 420, compact: bool = False):
+    """막대 = 매출(원, PC/MO 쌓음) · 선 = ROAS. label_of: 묶음 시작일 → x축 글자, partial: 진행 중인 묶음."""
     import plotly.graph_objects as go
     t = t.sort_values("month").copy()
     t["ROAS"] = [(r / c * 100) if c > 0 else None for r, c in zip(t["매출"], t["광고비"])]
-    span_years = len({m.year for m in t["month"]}) > 1
-    x = [(f"{m:%y.%m}" if span_years else f"{m.month}월") + (" (진행 중)" if m == cur_month else "")
-         for m in t["month"]]
-    op = [0.45 if m == cur_month else 1.0 for m in t["month"]]
+    x = [label_of.get(m, str(m)) + (" (진행 중)" if m in partial and not compact else "") for m in t["month"]]
+    op = [0.45 if m in partial else 1.0 for m in t["month"]]
     fig = go.Figure()
     cd = list(zip(t["광고비"], t["매출"], t["ROAS"].fillna(0), t["구매"]))
     hov = ("<b>%{x}</b><br>광고비 %{customdata[0]:,.0f}원<br>매출 %{customdata[1]:,.0f}원"
-           "<br>ROAS %{customdata[2]:,.0f}%<br>구매 %{customdata[3]:,.0f}건<extra>%{fullData.name} %{y:,.1f}백만원</extra>")
+           "<br>ROAS %{customdata[2]:,.0f}%<br>구매 %{customdata[3]:,.0f}건<extra>%{fullData.name} %{y:,.0f}원</extra>")
     for k in ("PC", "MO", "기기 미구분"):
         if k == "기기 미구분" and float(t[k].sum()) <= 0:
             continue
-        fig.add_bar(x=x, y=t[k] / 1e6, name=f"매출 {k}" if k != "기기 미구분" else "매출 (기기 미구분)",
+        fig.add_bar(x=x, y=t[k], name=f"매출 {k}" if k != "기기 미구분" else "매출 (기기 미구분)",
                     marker=dict(color=MT_COLORS[k], opacity=op), customdata=cd, hovertemplate=hov)
-    fig.add_scatter(x=x, y=t["ROAS"], name="ROAS", yaxis="y2", mode="lines+markers+text",
+    _many = len(x) > 16
+    fig.add_scatter(x=x, y=t["ROAS"], name="ROAS", yaxis="y2",
+                    mode="lines+markers" if _many else "lines+markers+text",
                     line=dict(color=MT_COLORS["ROAS"], width=3, shape="spline", smoothing=0.8),
-                    marker=dict(size=9, color="white", line=dict(color=MT_COLORS["ROAS"], width=2.5)),
+                    marker=dict(size=7 if _many else 9, color="white", line=dict(color=MT_COLORS["ROAS"], width=2.5)),
                     text=[f"{v:,.0f}%" if v == v and v is not None else "" for v in t["ROAS"]],
                     textposition="top center", textfont=dict(size=11 if compact else 12, color=MT_COLORS["ROAS"]),
                     customdata=cd, hovertemplate=hov, connectgaps=True)
@@ -15682,81 +15684,167 @@ def _mt_fig(t: pd.DataFrame, title: str, cur_month: date, height: int = 420, com
     fig.add_annotation(xref="paper", x=1, yref="y2", y=OPS_KPI_ROAS_LOW, text=f"기준 {OPS_KPI_ROAS_LOW:.0f}%",
                        showarrow=False, xanchor="right", yanchor="bottom", font=dict(size=10, color="#E4572E"))
     fig.update_layout(
-        title=dict(text=title + ("" if compact else " · 막대 = 매출(백만원) · 선 = ROAS"),
+        title=dict(text=title + ("" if compact else " · 막대 = 매출(원) · 선 = ROAS"),
                    font=dict(size=14 if compact else 16), y=0.98 if not compact else 0.95), barmode="stack", height=height,
         margin=dict(l=10, r=10, t=70 if not compact else 40, b=40), plot_bgcolor="white",
         legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="left", x=0, font=dict(size=11),
                     traceorder="normal"),
-        xaxis=dict(automargin=True, tickfont=dict(size=12 if not compact else 11)),
+        xaxis=dict(automargin=True, tickfont=dict(size=12 if not compact else 11), type="category"),
         showlegend=not compact, hovermode="x unified" if not compact else "closest",
-        yaxis=dict(title=None if compact else "매출(백만원)", gridcolor="#EEF0F4", tickformat=",.0f",
-                   rangemode="tozero", automargin=True),
+        # 매출 축은 백만원 대신 **원 단위 전체 금액**(2026-12-14 요청)
+        yaxis=dict(title=None if compact else "매출(원)", gridcolor="#EEF0F4", tickformat=",.0f",
+                   ticksuffix="원", rangemode="tozero", automargin=True),
         yaxis2=dict(title=None, overlaying="y", side="right", showgrid=False, automargin=True,
                     range=[0, _rmax], ticksuffix="%"),
-        bargap=0.45)
+        bargap=0.45 if len(x) <= 16 else 0.25)
     return fig
 
 
+_MT_WD = "월화수목금토일"
+
+
+def _mt_buckets(unit: str, a: date, b: date) -> list:
+    """a~b를 단위(연간/월별/주별/일별)로 나눈 [(시작, 끝)] — 끝은 b를 넘지 않는다. 주는 월~일."""
+    out = []
+    if unit == "연간":
+        y = a.year
+        while y <= b.year:
+            out.append((max(date(y, 1, 1), a), min(date(y, 12, 31), b)))
+            y += 1
+    elif unit == "월별":
+        m = a.replace(day=1)
+        while m <= b:
+            me = (m.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+            out.append((max(m, a), min(me, b)))
+            m = me + timedelta(days=1)
+    elif unit == "주별":
+        w = a - timedelta(days=a.weekday())
+        while w <= b:
+            out.append((max(w, a), min(w + timedelta(days=6), b)))
+            w += timedelta(days=7)
+    else:
+        d = a
+        while d <= b:
+            out.append((d, d))
+            d += timedelta(days=1)
+    return out
+
+
+def _mt_label(unit: str, bs: date, be: date, span_years: bool) -> str:
+    if unit == "연간":
+        return f"{bs.year}년"
+    if unit == "월별":
+        return f"{bs:%y.%m}" if span_years else f"{bs.month}월"
+    if unit == "주별":
+        return f"{bs:%m/%d}~{be:%m/%d}"
+    return f"{bs:%m/%d}({_MT_WD[bs.weekday()]})"
+
+
+def _mt_natural_end(unit: str, bs: date) -> date:
+    if unit == "연간":
+        return date(bs.year, 12, 31)
+    if unit == "월별":
+        return (bs.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+    if unit == "주별":
+        return bs - timedelta(days=bs.weekday()) + timedelta(days=6)
+    return bs
+
+
 def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budget=None):
-    """월별 추이 — 매체별 월 매출(PC/MO 쌓은 막대) + GA ROAS(곡선)."""
+    """기간별 추이 — 매체별 매출(PC/MO 쌓은 막대) + GA ROAS(곡선). 연간·월별·주별·일별·직접 선택."""
     st.markdown("## 📈 월별 추이")
-    st.caption("막대 = 월 매출(PC·MO로 나눠 쌓음) · 선 = GA ROAS · 점선 = 사내 기준 ROAS "
-               f"{OPS_KPI_ROAS_LOW:.0f}%. 숫자는 **채널 성과와 같은 계산**이라 같은 달을 채널 성과에서 보면 똑같습니다.")
+    st.caption("막대 = 매출(PC·MO로 나눠 쌓음, 원) · 선 = GA ROAS · 점선 = 사내 기준 ROAS "
+               f"{OPS_KPI_ROAS_LOW:.0f}%. 숫자는 **채널 성과와 같은 계산**이라 같은 기간을 채널 성과에서 보면 똑같습니다.")
     mst = media_master_frame(master)
     today = kst_today()
-    last = today - timedelta(days=1)                   # 이번 달은 1일~어제
-    cur_month = last.replace(day=1)
-    # 데이터가 있는 첫 달(광고비·GA 둘 다 있는 달부터)
+    last = today - timedelta(days=1)                   # 오늘은 빼고 어제까지
+    # 데이터가 있는 첫날(광고비·GA 둘 다 있는 날부터)
     def _first(df_):
         try:
             return pd.to_datetime(df_["report_date"], errors="coerce").min().date()
         except Exception:
             return None
     _f = [d for d in (_first(ad_spend), _first(ga_daily)) if d]
-    first_ok = max(_f).replace(day=1) if _f else cur_month
-    all_months = _mt_month_list(first_ok, cur_month)
+    first_ok = max(_f) if _f else last.replace(day=1)
 
-    c1, c2, c3 = st.columns([0.35, 0.35, 0.3])
-    with c1:
-        preset = st.radio("기간", ["최근 6개월", "최근 12개월", "올해", "직접 선택"], horizontal=True,
-                          key="mt_preset", label_visibility="collapsed")
-    if preset == "최근 6개월":
-        months = all_months[-6:]
-    elif preset == "최근 12개월":
-        months = all_months[-12:]
-    elif preset == "올해":
-        months = [m for m in all_months if m.year == cur_month.year]
-    else:
-        lab = [f"{m:%Y-%m}" for m in all_months]
+    unit = st.radio("단위", ["연간", "월별", "주별", "일별", "직접 선택"], index=1, horizontal=True,
+                    key="mt_unit", label_visibility="collapsed")
+    c2, c3 = st.columns([0.6, 0.4])
+    if unit == "연간":
+        a, b = date(first_ok.year, 1, 1), last
+        bunit = "연간"
+    elif unit == "월별":
+        mlist = [bs for bs, _ in _mt_buckets("월별", first_ok.replace(day=1), last)]
+        lab = [f"{m:%Y-%m}" for m in mlist]
         with c2:
-            a, b = st.select_slider("월 범위", options=lab, value=(lab[max(0, len(lab) - 6)], lab[-1]),
-                                    key="mt_range", label_visibility="collapsed")
-        months = [m for m in all_months if a <= f"{m:%Y-%m}" <= b]
-    if not months:
-        st.info("보여줄 달이 없습니다.")
+            ra, rb = st.select_slider("월 범위", options=lab, value=(lab[max(0, len(lab) - 6)], lab[-1]),
+                                      key="mt_range", label_visibility="collapsed")
+        a = date(int(ra[:4]), int(ra[5:]), 1)
+        b = _mt_natural_end("월별", date(int(rb[:4]), int(rb[5:]), 1))
+        bunit = "월별"
+    elif unit == "주별":
+        with c2:
+            nw = st.slider("최근 몇 주", 4, 26, 8, key="mt_weeks")
+        a = last - timedelta(days=last.weekday()) - timedelta(weeks=nw - 1)
+        b = last
+        bunit = "주별"
+    elif unit == "일별":
+        with c2:
+            nd = st.slider("최근 며칠", 7, 62, 14, key="mt_days")
+        a, b = last - timedelta(days=nd - 1), last
+        bunit = "일별"
+    else:
+        with c2:
+            cc1, cc2 = st.columns([0.6, 0.4])
+            with cc1:
+                rng = st.date_input("기간", value=(last.replace(day=1), last), min_value=first_ok,
+                                    max_value=last, key="mt_custom", label_visibility="collapsed")
+            with cc2:
+                bunit = st.radio("묶는 단위", ["일별", "주별", "월별"], horizontal=True, key="mt_custom_unit",
+                                 label_visibility="collapsed")
+        if not (isinstance(rng, (list, tuple)) and len(rng) == 2):
+            st.info("시작일과 종료일을 둘 다 골라주세요.")
+            return
+        a, b = rng
+    a, b = max(a, first_ok), min(b, last)
+    buckets = _mt_buckets(bunit, a, b)
+    if not buckets:
+        st.info("보여줄 기간이 없습니다.")
         return
+    if bunit == "일별" and len(buckets) > 62:
+        st.warning("일별은 최대 62일까지 봅니다 — 앞쪽을 잘랐습니다.")
+        buckets = buckets[-62:]
     with c3:
-        st.caption(f"데이터가 있는 첫 달: **{first_ok:%Y년 %m월}** · 이번 달은 {cur_month.month}/1~{last.month}/{last.day} (연한 막대)")
+        st.caption(f"데이터가 있는 첫날: **{first_ok:%Y-%m-%d}** · 오늘은 빼고 어제({last.month}/{last.day})까지 · "
+                   "끝나지 않은 기간은 연한 막대")
+    keys = [bs for bs, _ in buckets]
+    span_years = len({bs.year for bs in keys}) > 1
+    label_of = {bs: _mt_label(bunit, bs, be, span_years) for bs, be in buckets}
+    partial = {bs for bs, be in buckets if be < _mt_natural_end(bunit, bs)}
 
-    d = _mt_data(ad_spend, ga_daily, mst, channel_mix, budget, months, last)
+    d = _mt_data(ad_spend, ga_daily, mst, channel_mix, budget, buckets)
     if d.empty:
         st.info("선택한 기간에 광고비·매출 데이터가 없습니다.")
         return
     order = (d.groupby("매체")["_order"].min().sort_values().index.tolist())
     tot = _mt_total(d)
+    _cols = ["광고비", "매출", "구매", "PC", "MO", "기기 미구분"]
+
+    def _by(md):
+        tm = d[d["매체"] == md].groupby("month")[_cols].sum().reindex(keys).fillna(0)
+        tm.index.name = "month"
+        return tm.reset_index()
 
     # ── 매체 버튼 ──
     opts = ["TOTAL"] + order
     sel = _gc_choice("매체", opts, key="mt_media")
     if sel == "TOTAL":
-        t, ttl = tot, "TOTAL (채널 성과 '전체'와 같은 기준)"
-    else:
-        t = d[d["매체"] == sel].groupby("month")[["광고비", "매출", "구매", "PC", "MO", "기기 미구분"]].sum().reset_index()
-        t = t.set_index("month").reindex(months).fillna(0)
+        t = tot.set_index("month").reindex(keys).fillna(0)
         t.index.name = "month"
-        t = t.reset_index()
-        ttl = sel
-    st.plotly_chart(_mt_fig(t, ttl, cur_month), use_container_width=True, key="mt_main")
+        t, ttl = t.reset_index(), "TOTAL (채널 성과 '전체'와 같은 기준)"
+    else:
+        t, ttl = _by(sel), sel
+    st.plotly_chart(_mt_fig(t, ttl, label_of, partial), use_container_width=True, key="mt_main")
     if sel == "TOTAL":
         st.caption("TOTAL 매출은 GA 기준 매체만 더합니다(외부몰의 '매체 신고 매출'은 기준이 달라 빼고, 광고비는 전부 포함) — "
                    "채널 성과 상단 'GA 매출 ROAS' 카드와 같은 계산입니다.")
@@ -15767,11 +15855,8 @@ def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budg
     with st.expander("🧩 매체별 한눈에 보기", expanded=True):
         cols = st.columns(2)
         for i, md in enumerate(order):
-            tm = d[d["매체"] == md].groupby("month")[["광고비", "매출", "구매", "PC", "MO", "기기 미구분"]].sum()
-            tm = tm.reindex(months).fillna(0)
-            tm.index.name = "month"
             with cols[i % 2]:
-                st.plotly_chart(_mt_fig(tm.reset_index(), md, cur_month, height=290, compact=True),
+                st.plotly_chart(_mt_fig(_by(md), md, label_of, partial, height=290, compact=True),
                                 use_container_width=True, key=f"mt_small_{i}")
         st.caption("작은 차트: 진한 파랑 = PC 매출 · 연한 파랑 = MO 매출 · 회색 = 기기 미구분 · 빨간 선 = ROAS")
 
@@ -15779,31 +15864,31 @@ def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budg
     rows = []
     src = d if sel == "TOTAL" else d[d["매체"] == sel]
     for md in (order if sel == "TOTAL" else [sel]):
-        sub = src[src["매체"] == md].set_index("month").reindex(months)
+        sub = src[src["매체"] == md].groupby("month")[_cols].sum().reindex(keys)
         prev = None
-        for m in months:
-            r = sub.loc[m] if m in sub.index else None
-            cost = float(r["광고비"]) if r is not None and r["광고비"] == r["광고비"] else 0.0
-            rev = float(r["매출"]) if r is not None and r["매출"] == r["매출"] else 0.0
+        for bs, be in buckets:
+            r = sub.loc[bs]
+            _v = lambda c: float(r[c]) if r[c] == r[c] else 0.0
+            cost, rev = _v("광고비"), _v("매출")
             roas = (rev / cost * 100) if cost > 0 else None
-            rows.append({"월": f"{m:%Y-%m}" + (" (진행 중)" if m == cur_month else ""), "매체": md,
-                         "광고비": cost, "매출 PC": float(r["PC"]) if r is not None and r["PC"] == r["PC"] else 0.0,
-                         "매출 MO": float(r["MO"]) if r is not None and r["MO"] == r["MO"] else 0.0,
-                         "매출 기기 미구분": float(r["기기 미구분"]) if r is not None and r["기기 미구분"] == r["기기 미구분"] else 0.0,
-                         "매출 합계": rev, "ROAS(%)": roas,
-                         "전월 대비 ROAS(%p)": (roas - prev) if (roas is not None and prev is not None) else None})
+            rows.append({"기간": label_of[bs] + (" (진행 중)" if bs in partial else ""),
+                         "시작일": bs, "종료일": be, "매체": md,
+                         "광고비": cost, "매출 PC": _v("PC"), "매출 MO": _v("MO"),
+                         "매출 기기 미구분": _v("기기 미구분"), "매출 합계": rev, "ROAS(%)": roas,
+                         "직전 대비 ROAS(%p)": (roas - prev) if (roas is not None and prev is not None) else None})
             prev = roas
     tb = pd.DataFrame(rows)
-    st.markdown("#### 월 × 매체 표")
+    st.markdown(f"#### {bunit if bunit != '연간' else '연'} × 매체 표")
     st.dataframe(tb, use_container_width=True, hide_index=True, column_config={
         c: st.column_config.NumberColumn(format="localized") for c in ("광고비", "매출 PC", "매출 MO", "매출 기기 미구분", "매출 합계")
     } | {"ROAS(%)": st.column_config.NumberColumn(format="%.0f%%"),
-         "전월 대비 ROAS(%p)": st.column_config.NumberColumn(format="%+.0f")})
+         "직전 대비 ROAS(%p)": st.column_config.NumberColumn(format="%+.0f")})
     try:
         import io
         bio = io.BytesIO()
-        tb.to_excel(bio, index=False, sheet_name="월별 추이")
-        st.download_button("📗 엑셀로 내려받기", bio.getvalue(), file_name=f"월별추이_{months[0]:%Y%m}-{months[-1]:%Y%m}.xlsx",
+        tb.to_excel(bio, index=False, sheet_name="기간별 추이")
+        st.download_button("📗 엑셀로 내려받기", bio.getvalue(),
+                           file_name=f"추이_{bunit}_{buckets[0][0]:%Y%m%d}-{buckets[-1][1]:%Y%m%d}.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="mt_xlsx")
     except Exception as e:
         st.caption(f"엑셀 만들기 실패 — {str(e)[:120]}")
