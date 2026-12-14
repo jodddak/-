@@ -15686,8 +15686,12 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
     _roas = [v for v in t["ROAS"] if v is not None and v == v]
     _rmax = max(_roas + [OPS_KPI_ROAS_LOW]) * (1.45 if not compact else 1.3)
     _bar_top = [float(a) for a in (t["PC"] + t["MO"] + t["기기 미구분"])]
-    _ymax = (max(_bar_top) if _bar_top else 0) * (1.45 if (not compact and n <= 12) else 1.12) or 1
+    _ymax = (max(_bar_top) if _bar_top else 0) * (1.8 if (not compact and n <= 12) else 1.15) or 1
     _rstep = 50 if _rmax <= 400 else (100 if _rmax <= 1000 else (200 if _rmax <= 2000 else 500))
+    # 큰 화면은 ROAS 선을 위쪽 띠(0%가 높이의 절반쯤)에 그려 막대·숫자와 덜 겹치게 한다
+    _rtop = max(_roas + [OPS_KPI_ROAS_LOW])
+    _r_rng = ([-_rtop * 1.0, _rtop * 1.22] if (not compact and n <= 12) else [0, _rmax])
+    _r_ticks = [v for v in range(0, int(_r_rng[1]) + 1, _rstep)]
     # 기준선(사내 ROAS 기준)
     fig.add_shape(type="line", xref="paper", x0=0, x1=1, yref="y2", y0=OPS_KPI_ROAS_LOW, y1=OPS_KPI_ROAS_LOW,
                   line=dict(color=RED, width=1, dash="dot"), layer="below")
@@ -15720,11 +15724,12 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
                    font=dict(size=15 if compact else 19, color=INK, family=FONT),
                    x=0.5 if not compact else 0, xanchor="center" if not compact else "left",
                    y=0.97 if not compact else 0.95),
-        barmode="stack", height=height + (40 if not compact else 0), barcornerradius=6,
+        barmode="stack", height=height + (100 if not compact else 0), barcornerradius=6,
         font=dict(family=FONT, color=SUB),
-        margin=dict(l=10, r=10, t=78 if not compact else 40, b=10), plot_bgcolor="white", paper_bgcolor="white",
+        margin=dict(l=10, r=10, t=92 if not compact else 40, b=10), plot_bgcolor="white", paper_bgcolor="white",
         legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="center", x=0.5,
-                    font=dict(size=12, color=INK, family=FONT), traceorder="normal", itemsizing="constant"),
+                    font=dict(size=12, color=INK, family=FONT), traceorder="normal", itemsizing="constant",
+                    entrywidth=130, entrywidthmode="pixels"),
         xaxis=dict(automargin=True, type="category", showgrid=False, showline=True, linecolor="#DEE2E6",
                    ticks="", tickfont=dict(size=12 if not compact else 10, color="#495057")),
         showlegend=not compact, hovermode="x unified" if not compact else "closest",
@@ -15734,7 +15739,7 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
                    ticksuffix="원", range=[0, _ymax], automargin=True,
                    tickfont=dict(size=11 if not compact else 10, color=SUB)),
         yaxis2=dict(title=None, overlaying="y", side="right", showgrid=False, zeroline=False, automargin=True,
-                    range=[0, _rmax], dtick=_rstep, ticksuffix="%", tickfont=dict(size=11 if not compact else 10, color=BLUE)),
+                    range=_r_rng, tickvals=_r_ticks, ticktext=[f"{v:,}%" for v in _r_ticks], tickfont=dict(size=11 if not compact else 10, color=BLUE)),
         bargap=(0.55 if n <= 8 else 0.4) if n <= 16 else 0.25)
     return fig
 
