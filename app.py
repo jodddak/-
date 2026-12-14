@@ -15704,6 +15704,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
 
     mst = media_master_frame(master)
 
+    _perf("성과:기간바 전")
     # ── 기간 바 ──────────────────────────────────────────
     # 프리셋을 고르면 날짜가 그에 맞게 채워지고, 채워진 날짜를 손으로 고쳐도 된다.
     # (date_input의 key에 preset을 넣어야 프리셋을 바꿨을 때 값이 새로 잡힌다)
@@ -15722,6 +15723,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
         st.caption("📡 **오늘** GA 구매·매출은 GA4에서 바로 받은 값입니다(10분마다 새로 받음, 몇 시간 늦게 집계돼 "
                    "실제보다 적을 수 있음). 매체 광고비는 동기화된 날짜(보통 어제)까지만 들어 있어 오늘 ROAS는 참고용입니다.")
 
+    _perf("성과:입력패널 전")
     # ── 입력·참고 패널 ──────────────────────────────────────────────────
     # 매일 보는 건 숫자지 입력 폼이 아니다. 함수로만 정의해두고 페이지 맨 아래에서 그린다.
     def _render_cp_tools():
@@ -15885,8 +15887,10 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
                         "'카카오톡 플친' 줄에서 보세요."
                     )
 
+    _perf("성과:집계 전")
     # ── 집계 (월별 추이 화면과 같은 계산) ─────────────────────
     df, ga_map, _ex_ga, _rc_ga, n_months = _cp_media_frame(ad_spend, ga_daily, mst, channel_mix, budget, start, end)
+    _perf("성과:알림 전")
     # ── 알림·보정 내역 ────────────────────────────────────
     # 예전엔 표 위에 줄줄이 떠서 표가 한참 아래로 밀렸다. 매일 볼 건 표라서, 알림은 표 **아래**
     # 접힌 패널로 모으고 제목에 건수(확인이 필요한 경고는 따로)만 보여준다.
@@ -15956,6 +15960,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
                 + " (가장 최근 동기화 기준)"
             )
 
+    _perf("성과:필터 전")
     # ── 구분 필터 (KPI보다 위) ────────────────────────────
     # 필터를 KPI 아래에 두면 '자사몰'을 골라도 위 숫자는 전체라서 예산·ROAS를 잘못 읽게 된다.
     # 자사몰과 외부몰은 재원도 매출 집계 방식도 달라 반드시 같이 걸러야 한다.
@@ -15967,6 +15972,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
     scope_f = "전체"
     view = df.sort_values("_order")
 
+    _perf("성과:KPI 전")
     # ── 상단 KPI (구분별로 미리 만든다) ─────────────────────
     def _kpi_html(scope_f, view):
       tot_cost = view["비용"].sum()
@@ -16044,6 +16050,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
         if _sc == "전체":
             tot_cost, tot_rev, tot_conv, _mixed_out = _tc, _tr, _tn, _mo
 
+    _perf("성과:표 전")
     # ── 표 ───────────────────────────────────────────────
     heads = ["구분", "매체", "노출", "클릭", "CTR", "CPC", "총비용(VAT 포함)",
              "회원가입", "가입당비용", "GA 구매", "GA 매출", "GA ROAS", "월 예산(VAT 포함)", "예산 소진율"]
@@ -16220,6 +16227,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
         body.append('<tr class="cp-idle-note"><td class="l" colspan="14" style="color:#9ca3af;'
                     'font-size:11px;padding:6px 10px">이번 기간 집행 없는 매체 '
                     f'{len(_idle_names)}개는 숨김 — {" · ".join(_idle_names)} (합계에는 포함)</td></tr>')
+    _perf("성과:합계 전")
     s_cost, s_bud = view["비용"].sum(), view["월예산"].sum()
     s_su = float(view["회원가입"].sum()) if "회원가입" in view.columns else 0.0
     s_cpsu = _cp_won(s_cost / s_su) if s_su > 0 else '<span class="cp-mute">—</span>'
@@ -16556,6 +16564,7 @@ tr.cp-selrow td{background:#EAF0FF;font-weight:800;color:#1E3A8A;border-top:2px 
             _render_cp_notices()
 
     # 어느 매체에도 안 잡힌 GA 유입을 드러낸다. 조용히 사라지면 합계가 안 맞는 걸 눈치채기 어렵다.
+    _perf("성과:미매칭 전")
     un = ga_map.get("_미매칭", {})
     if un.get("rev", 0) > 0 or un.get("conv", 0) > 0:
         with st.expander(
