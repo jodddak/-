@@ -23109,8 +23109,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             with _dc2:
                 _gc_choice("디바이스", [GC_DETAIL_ALL, "PC", "MO"], key=f"gc_device_{KAKAO_MOMENT_CHANNEL}")
             if _gc_kdev:
-                st.caption(f"📱 카카오모먼트 **{_gc_kdev}** 몫만 보는 중 — 노출·클릭·광고비는 카카오 소재 디바이스 보고서, "
-                           "GA 구매·매출·회원가입은 GA4 기기(데스크톱=PC, 모바일·태블릿=MO) 비중으로 소재마다 나눈 값입니다.")
+                st.caption(f"📱 카카오모먼트 **{_gc_kdev}** 몫만 보는 중 — 캠페인 이름에 _PC/_MO가 있으면 그 캠페인만 보여줍니다. "
+                           "이름에 기기 표시가 없는 캠페인과 GA 구매·매출은 카카오 디바이스 보고서·GA4 기기 비중으로 나눈 값입니다.")
     _gc_render_all = st.session_state.get("gc_xlsx_full_pending") is not None
 
     from contextlib import contextmanager as _ctxmgr
@@ -23809,6 +23809,12 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     _tn = _gc_tgt_norm(target)
                     _cn = _gc_tgt_norm(campaign)
                     _same = [a for a in _ads_lbl if _gc_tgt_norm(a.get("adset")) == _tn]
+                    # 카카오모먼트 PC/MO 탭 — 그 기기 캠페인(_PC/_MO)의 그룹 상태만 본다. 안 그러면 PC에선
+                    # 꺼둔 그룹이 MO 캠페인에서 켜져 있다는 이유로 PC 탭에 켜진 그룹으로 보였다(2026-12-14).
+                    if label == KAKAO_MOMENT_CHANNEL and _gc_kdev:
+                        _same_d = [a for a in _same if _kakao_campaign_device(a.get("campaign")) == _gc_kdev]
+                        if _same_d:
+                            _same = _same_d
                     _same_c = [a for a in _same if _cn and (_gc_tgt_norm(a.get("campaign")) == _cn
                                or _gc_tgt_norm(a.get("campaign")).endswith(_cn)
                                or _cn.endswith(_gc_tgt_norm(a.get("campaign"))))]
