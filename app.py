@@ -12614,70 +12614,98 @@ def fetch_ga4_creative_device(start: date, end: date, source_word: str) -> dict:
     return out
 
 
+def _kakao_campaign_device(campaign):
+    """캠페인 이름에 기기 표시(_PC / _MO)가 있으면 그 기기. 카카오모먼트 윈터페스티벌처럼
+    캠페인을 PC·MO로 따로 만든 경우 이 이름이 정답이다(기기 보고서 비중보다 정확)."""
+    m = re.search(r"(?:^|[_\s\-])(PC|MO)(?:$|[_\s\-])", str(campaign or "").upper())
+    return m.group(1) if m else None
+
+
 def _gc_kakao_device_scale(ad_creative: pd.DataFrame, d: pd.DataFrame, start: date, end: date, dev: str):
-    """소재별 성과 카카오모먼트를 한 기기(PC/MO)만 남게 줄인다 — 소재마다 그 기기 몫(비중)만 곱한다.
-    매체 쪽은 카카오 소재 디바이스 보고서, GA 쪽은 GA4 기기(데스크톱=PC, 모바일·태블릿=MO) 비중.
-    소재 비중을 못 찾으면 계정 전체 기기 비중을 쓴다. 돌려주는 값: (ad_creative, d, 메모)."""
+    """소재별 성과 카카오모먼트를 한 기기(PC/MO)만 남게 줄인다.
+    ① 캠페인 이름에 _PC/_MO가 있으면 그 캠페인은 통째로 그 기기다(다른 기기 탭에선 0).
+    ② 표시가 없는 캠페인만 비중으로 나눈다 — 매체 쪽은 카카오 소재 디바이스 보고서
+       (소재·캠페인·광고그룹 단위), GA 쪽은 GA4 기기(데스크톱=PC, 모바일·태블릿=MO) 비중.
+       소재 비중을 못 찾으면 계정 전체 기기 비중. 보고서는 ②가 필요할 때만 받는다(느리다).
+    돌려주는 값: (ad_creative, d, 메모)."""
     note = []
-    acct = {}
-    try:
-        acct = fetch_kakao_moment_device(start, end) or {}
-    except Exception as e:
-        note.append(f"계정 디바이스 비중 실패: {str(e)[:80]}")
+    _acct_box = {}
 
     def _acct_share(k):
+        if "v" not in _acct_box:
+            try:
+                _acct_box["v"] = fetch_kakao_moment_device(start, end) or {}
+            except Exception as e:
+                _acct_box["v"] = {}
+                note.append(f"계정 디바이스 비중 실패: {str(e)[:80]}")
+        acct = _acct_box["v"]
         tot = sum(float((acct.get(x) or {}).get(k) or 0) for x in ("PC", "MO"))
         return float((acct.get(dev) or {}).get(k) or 0) / tot if tot > 0 else 0.5
 
     if ad_creative is not None and not ad_creative.empty and "channel" in ad_creative.columns:
-        try:
-            cdev = fetch_kakao_moment_creative_device(start, end) or {}
-        except Exception as e:
-            cdev = {}
-            note.append(f"소재 디바이스 보고서 실패 — 계정 비중으로 대신: {str(e)[:80]}")
         a = ad_creative.copy()
         _m = a["channel"].map(_gc_channel) == KAKAO_MOMENT_CHANNEL
         if _m.any():
+            _cps = (a.loc[_m, "campaign"] if "campaign" in a.columns
+                    else pd.Series("", index=a.index[_m])).fillna("")
+            _ags = (a.loc[_m, "adset"] if "adset" in a.columns
+                    else pd.Series("", index=a.index[_m])).fillna("")
+            _cdv = _cps.map(_kakao_campaign_device)
+            cdev = {}
+            if _cdv.isna().any():
+                try:
+                    cdev = fetch_kakao_moment_creative_device(start, end) or {}
+                except Exception as e:
+                    note.append(f"소재 디바이스 보고서 실패 — 계정 비중으로 대신: {str(e)[:80]}")
             for j, (col, k) in enumerate((("impressions", "imp"), ("clicks", "clk"), ("cost_incl_vat", "cost"))):
                 if col not in a.columns:
                     continue
-                def _sh(nm, cp="", ag="", j=j, k=k):
-                    # 광고그룹 단위 비중을 먼저 — 없으면 소재 이름 합계 — 없으면 계정 비중
-                    for v in (cdev.get(("__grp__", str(nm).strip(), str(cp or "").strip(), _creative_adset_label(ag).strip())),
+
+                def _sh(nm, cp, ag, cd, j=j, k=k):
+                    if cd:
+                        return 1.0 if cd == dev else 0.0
+                    for v in (cdev.get(("__grp__", str(nm).strip(), str(cp or "").strip(),
+                                        _creative_adset_label(ag).strip())),
                               cdev.get(str(nm).strip())):
                         if v:
                             tot = v["PC"][j] + v["MO"][j]
                             if tot > 0:
                                 return v[dev][j] / tot
                     return _acct_share(k)
-                _cps = a.loc[_m, "campaign"] if "campaign" in a.columns else pd.Series("", index=a.index[_m])
-                _ags = a.loc[_m, "adset"] if "adset" in a.columns else pd.Series("", index=a.index[_m])
-                sh = pd.Series([_sh(nm, cp, ag) for nm, cp, ag in
-                                zip(a.loc[_m, "creative"], _cps.fillna(""), _ags.fillna(""))],
-                               index=a.index[_m])
+                sh = pd.Series([_sh(nm, cp, ag, cd) for nm, cp, ag, cd in
+                                zip(a.loc[_m, "creative"], _cps, _ags, _cdv)], index=a.index[_m])
                 a[col] = pd.to_numeric(a[col], errors="coerce").fillna(0).astype(float)
                 a.loc[_m, col] = pd.to_numeric(a.loc[_m, col], errors="coerce").fillna(0) * sh
             ad_creative = a
     if d is not None and not d.empty and "source_medium" in d.columns:
-        try:
-            gdev = fetch_ga4_creative_device(start, end, "kakaomoment") or {}
-        except Exception as e:
-            gdev = {}
-            note.append(f"GA4 기기 조회 실패: {str(e)[:80]}")
         g = d.copy()
         _m = g["source_medium"].astype(str).str.lower().str.contains("kakaomoment", na=False)
         if _m.any():
+            _gcp = (g.loc[_m, "campaign"] if "campaign" in g.columns
+                    else pd.Series("", index=g.index[_m])).fillna("")
+            _gdv = _gcp.map(_kakao_campaign_device)
+            gdev = {}
+            if _gdv.isna().any():
+                try:
+                    gdev = fetch_ga4_creative_device(start, end, "kakaomoment") or {}
+                except Exception as e:
+                    note.append(f"GA4 기기 조회 실패: {str(e)[:80]}")
             _tot = [0.0] * 4
             _dv = [0.0] * 4
             for v in gdev.values():
                 for j in range(4):
                     _tot[j] += v["PC"][j] + v["MO"][j]
                     _dv[j] += v[dev][j]
+            _cre = (g.loc[_m, "creative"] if "creative" in g.columns
+                    else pd.Series("", index=g.index[_m])).fillna("")
             for j, col in enumerate(("sessions", "conversions", "revenue", "signups")):
                 if col not in g.columns:
                     continue
                 fb = _dv[j] / _tot[j] if _tot[j] > 0 else (_dv[0] / _tot[0] if _tot[0] > 0 else 0.5)
-                def _gs(cp, ct, j=j, fb=fb):
+
+                def _gs(cp, ct, cd, j=j, fb=fb):
+                    if cd:
+                        return 1.0 if cd == dev else 0.0
                     v = gdev.get((str(cp), str(ct)))
                     if v:
                         tot = v["PC"][j] + v["MO"][j]
@@ -12686,7 +12714,7 @@ def _gc_kakao_device_scale(ad_creative: pd.DataFrame, d: pd.DataFrame, start: da
                         if j and (v["PC"][0] + v["MO"][0]) > 0:      # 구매가 없으면 세션 비중
                             return v[dev][0] / (v["PC"][0] + v["MO"][0])
                     return fb
-                sh = [_gs(cp, ct) for cp, ct in zip(g.loc[_m, "campaign"], g.loc[_m, "creative"])]
+                sh = [_gs(cp, ct, cd) for cp, ct, cd in zip(_gcp, _cre, _gdv)]
                 g[col] = pd.to_numeric(g[col], errors="coerce").fillna(0).astype(float)
                 g.loc[_m, col] = pd.to_numeric(g.loc[_m, col], errors="coerce").fillna(0) * pd.Series(sh, index=g.index[_m])
             d = g
