@@ -19087,6 +19087,8 @@ def _gc_detail_target_label(row):
         target = _mad
     if not target:
         return "그룹 미확인"
+    # '스태틱-리텐션'(UTM 오타)과 '스태틱_리텐션'(광고세트)이 버튼 두 개로 갈렸다 — 하이픈은 밑줄로 본다
+    target = target.replace("-", "_")
     norm = _gc_tgt_norm(target)
     pretty = {"패션관심타겟": "패션 관심타겟", "쇼핑관심타겟": "쇼핑 관심타겟",
               "방문자180일": "방문자 180일"}.get(norm, target)
