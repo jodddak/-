@@ -15549,7 +15549,7 @@ def _cp_media_frame(ad_spend, ga_daily, mst, channel_mix, budget, start: date, e
 # 비중(desktop=PC, mobile·tablet=MO)으로 나누고, 나눌 근거가 없으면 '기기 미구분'으로 둔다.
 # ══════════════════════════════════════════════════════════════
 MT_SPLIT_FUNCS = ("GFA_자사몰", "GFA_외부몰", "네이버 쇼핑검색광고", "카카오모먼트")
-MT_COLORS = {"PC": "#3B6FD8", "MO": "#7FB2F0", "기기 미구분": "#C9CED8", "ROAS": "#E4572E"}
+MT_COLORS = {"PC": "#0CA678", "MO": "#63E6BE", "기기 미구분": "#DEE2E6", "ROAS": "#3B82F6"}
 
 
 def _mt_month_list(first: date, last: date) -> list:
@@ -15655,12 +15655,19 @@ def _mt_total(d: pd.DataFrame) -> pd.DataFrame:
 
 
 def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: int = 420, compact: bool = False):
-    """막대 = 매출(원, PC/MO 쌓음) · 선 = ROAS. label_of: 묶음 시작일 → x축 글자, partial: 진행 중인 묶음."""
+    """막대 = 매출(원, PC/MO 쌓음) · 선 = ROAS. label_of: 묶음 시작일 → x축 글자, partial: 진행 중인 묶음.
+    디자인(2026-12-14 요청): 흰 바탕·옅은 가로선, 초록 계열 막대(둥근 모서리), 파란 선 + 흰 점,
+    막대 위에 매출(초록)·ROAS(파랑) 숫자, 최고 ROAS 말풍선, 범례는 아래 가운데."""
     import plotly.graph_objects as go
+    FONT = "Pretendard Variable, Pretendard, -apple-system, 'Noto Sans KR', sans-serif"
+    INK, SUB, GRID = "#212529", "#868E96", "#F1F3F5"
+    GREEN, BLUE, RED = "#0CA678", MT_COLORS["ROAS"], "#FA5252"
     t = t.sort_values("month").copy()
     t["ROAS"] = [(r / c * 100) if c > 0 else None for r, c in zip(t["매출"], t["광고비"])]
-    x = [label_of.get(m, str(m)) + (" (진행 중)" if m in partial and not compact else "") for m in t["month"]]
-    op = [0.45 if m in partial else 1.0 for m in t["month"]]
+    x = [label_of.get(m, str(m)) + ("<br><span style='color:#ADB5BD'>진행 중</span>"
+                                    if m in partial and not compact else "") for m in t["month"]]
+    op = [0.5 if m in partial else 1.0 for m in t["month"]]
+    n = len(x)
     fig = go.Figure()
     cd = list(zip(t["광고비"], t["매출"], t["ROAS"].fillna(0), t["구매"]))
     hov = ("<b>%{x}</b><br>광고비 %{customdata[0]:,.0f}원<br>매출 %{customdata[1]:,.0f}원"
@@ -15669,34 +15676,66 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
         if k == "기기 미구분" and float(t[k].sum()) <= 0:
             continue
         fig.add_bar(x=x, y=t[k], name=f"매출 {k}" if k != "기기 미구분" else "매출 (기기 미구분)",
-                    marker=dict(color=MT_COLORS[k], opacity=op), customdata=cd, hovertemplate=hov)
-    _many = len(x) > 16
-    fig.add_scatter(x=x, y=t["ROAS"], name="ROAS", yaxis="y2",
-                    mode="lines+markers" if _many else "lines+markers+text",
-                    line=dict(color=MT_COLORS["ROAS"], width=3, shape="spline", smoothing=0.8),
-                    marker=dict(size=7 if _many else 9, color="white", line=dict(color=MT_COLORS["ROAS"], width=2.5)),
-                    text=[f"{v:,.0f}%" if v == v and v is not None else "" for v in t["ROAS"]],
-                    textposition="top center", textfont=dict(size=11 if compact else 12, color=MT_COLORS["ROAS"]),
+                    marker=dict(color=MT_COLORS[k], opacity=op, line=dict(width=0)),
+                    customdata=cd, hovertemplate=hov)
+    fig.add_scatter(x=x, y=t["ROAS"], name="ROAS", yaxis="y2", mode="lines+markers",
+                    line=dict(color=BLUE, width=2.5 if not compact else 2),
+                    marker=dict(size=(9 if n <= 16 else 6) if not compact else 6, color="white",
+                                line=dict(color=BLUE, width=2.5 if not compact else 2)),
                     customdata=cd, hovertemplate=hov, connectgaps=True)
-    _rmax = max([v for v in t["ROAS"] if v is not None and v == v] + [OPS_KPI_ROAS_LOW]) * 1.25
+    _roas = [v for v in t["ROAS"] if v is not None and v == v]
+    _rmax = max(_roas + [OPS_KPI_ROAS_LOW]) * (1.45 if not compact else 1.3)
+    _bar_top = [float(a) for a in (t["PC"] + t["MO"] + t["기기 미구분"])]
+    _ymax = (max(_bar_top) if _bar_top else 0) * (1.45 if (not compact and n <= 12) else 1.12) or 1
+    _rstep = 50 if _rmax <= 400 else (100 if _rmax <= 1000 else (200 if _rmax <= 2000 else 500))
+    # 기준선(사내 ROAS 기준)
     fig.add_shape(type="line", xref="paper", x0=0, x1=1, yref="y2", y0=OPS_KPI_ROAS_LOW, y1=OPS_KPI_ROAS_LOW,
-                  line=dict(color="#E4572E", width=1, dash="dot"))
+                  line=dict(color=RED, width=1, dash="dot"), layer="below")
     fig.add_annotation(xref="paper", x=1, yref="y2", y=OPS_KPI_ROAS_LOW, text=f"기준 {OPS_KPI_ROAS_LOW:.0f}%",
-                       showarrow=False, xanchor="right", yanchor="bottom", font=dict(size=10, color="#E4572E"))
+                       showarrow=False, xanchor="right", yanchor="bottom",
+                       font=dict(size=10, color=RED, family=FONT))
+    # 막대 위 숫자 — 매출(초록 굵게) / ROAS(파랑). 기간이 많으면 겹치니 생략(마우스를 올리면 나온다)
+    if not compact and n <= 12:
+        for xi, top, rev, roas in zip(x, _bar_top, t["매출"], t["ROAS"]):
+            if top <= 0:
+                continue
+            fig.add_annotation(x=xi, y=top, yref="y", yanchor="bottom", yshift=4, showarrow=False,
+                               text=(f"<b style='color:{GREEN}'>{rev:,.0f}</b>"
+                                     + (f"<br><span style='color:{BLUE}'>ROAS {roas:,.0f}%</span>"
+                                        if roas is not None and roas == roas else "")),
+                               font=dict(size=12 if n <= 8 else 11, family=FONT), align="center")
+    # 최고 ROAS 말풍선 — 그 막대의 숫자 위에 얹는다(선·숫자와 안 겹치게)
+    if not compact and len(_roas) >= 3:
+        _bi = max((i for i, v in enumerate(t["ROAS"]) if v is not None and v == v), key=lambda i: t["ROAS"].iloc[i])
+        _lab_on = n <= 12 and _bar_top[_bi] > 0
+        fig.add_annotation(x=x[_bi], y=(_bar_top[_bi] if _lab_on else t["ROAS"].iloc[_bi]),
+                           yref=("y" if _lab_on else "y2"), yanchor="bottom",
+                           yshift=(46 if _lab_on else 14), showarrow=False,
+                           text=f"<b>최고 ROAS {t['ROAS'].iloc[_bi]:,.0f}%</b>",
+                           font=dict(size=12, color="white", family=FONT),
+                           bgcolor=BLUE, bordercolor=BLUE, borderpad=6, borderwidth=1)
     fig.update_layout(
-        title=dict(text=title + ("" if compact else " · 막대 = 매출(원) · 선 = ROAS"),
-                   font=dict(size=14 if compact else 16), y=0.98 if not compact else 0.95), barmode="stack", height=height,
-        margin=dict(l=10, r=10, t=70 if not compact else 40, b=40), plot_bgcolor="white",
-        legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="left", x=0, font=dict(size=11),
-                    traceorder="normal"),
-        xaxis=dict(automargin=True, tickfont=dict(size=12 if not compact else 11), type="category"),
+        title=dict(text=(f"<b>{title}</b>" + ("" if compact else
+                         f"<br><span style='font-size:12px;color:{SUB}'>막대 = 매출(원, PC·MO) · 선 = ROAS</span>")),
+                   font=dict(size=15 if compact else 19, color=INK, family=FONT),
+                   x=0.5 if not compact else 0, xanchor="center" if not compact else "left",
+                   y=0.97 if not compact else 0.95),
+        barmode="stack", height=height + (40 if not compact else 0), barcornerradius=6,
+        font=dict(family=FONT, color=SUB),
+        margin=dict(l=10, r=10, t=78 if not compact else 40, b=10), plot_bgcolor="white", paper_bgcolor="white",
+        legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="center", x=0.5,
+                    font=dict(size=12, color=INK, family=FONT), traceorder="normal", itemsizing="constant"),
+        xaxis=dict(automargin=True, type="category", showgrid=False, showline=True, linecolor="#DEE2E6",
+                   ticks="", tickfont=dict(size=12 if not compact else 10, color="#495057")),
         showlegend=not compact, hovermode="x unified" if not compact else "closest",
+        hoverlabel=dict(bgcolor="white", bordercolor="#DEE2E6", font=dict(family=FONT, color=INK)),
         # 매출 축은 백만원 대신 **원 단위 전체 금액**(2026-12-14 요청)
-        yaxis=dict(title=None if compact else "매출(원)", gridcolor="#EEF0F4", tickformat=",.0f",
-                   ticksuffix="원", rangemode="tozero", automargin=True),
-        yaxis2=dict(title=None, overlaying="y", side="right", showgrid=False, automargin=True,
-                    range=[0, _rmax], ticksuffix="%"),
-        bargap=0.45 if len(x) <= 16 else 0.25)
+        yaxis=dict(title=None, gridcolor=GRID, griddash="solid", zeroline=False, tickformat=",.0f",
+                   ticksuffix="원", range=[0, _ymax], automargin=True,
+                   tickfont=dict(size=11 if not compact else 10, color=SUB)),
+        yaxis2=dict(title=None, overlaying="y", side="right", showgrid=False, zeroline=False, automargin=True,
+                    range=[0, _rmax], dtick=_rstep, ticksuffix="%", tickfont=dict(size=11 if not compact else 10, color=BLUE)),
+        bargap=(0.55 if n <= 8 else 0.4) if n <= 16 else 0.25)
     return fig
 
 
@@ -15734,7 +15773,7 @@ def _mt_label(unit: str, bs: date, be: date, span_years: bool) -> str:
     if unit == "연간":
         return f"{bs.year}년"
     if unit == "월별":
-        return f"{bs:%y.%m}" if span_years else f"{bs.month}월"
+        return f"{bs.month}월" + (f"<br>{bs.year}년" if span_years else "")
     if unit == "주별":
         return f"{bs:%m/%d}~{be:%m/%d}"
     return f"{bs:%m/%d}({_MT_WD[bs.weekday()]})"
@@ -15871,7 +15910,7 @@ def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budg
             _v = lambda c: float(r[c]) if r[c] == r[c] else 0.0
             cost, rev = _v("광고비"), _v("매출")
             roas = (rev / cost * 100) if cost > 0 else None
-            rows.append({"기간": label_of[bs] + (" (진행 중)" if bs in partial else ""),
+            rows.append({"기간": label_of[bs].replace("<br>", " ") + (" (진행 중)" if bs in partial else ""),
                          "시작일": bs, "종료일": be, "매체": md,
                          "광고비": cost, "매출 PC": _v("PC"), "매출 MO": _v("MO"),
                          "매출 기기 미구분": _v("기기 미구분"), "매출 합계": rev, "ROAS(%)": roas,
