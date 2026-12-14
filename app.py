@@ -21865,9 +21865,10 @@ def _gc_status_table_body(card, recs, label, height, ti):
             skipped += 1
             continue
         target_key = _gc_manual_target_key(campaign, record.get("타겟팅") or "")
-        rows_out.append(dict(channel=label, creative=record.get("이름"),
+        _ch = str(record.get("_ch") or label)
+        rows_out.append(dict(channel=_ch, creative=record.get("이름"),
                              target=target_key, status=status, updated_at=_now))
-        keys_out.append((label, _creative_image_key(str(record.get("이름") or "")), target_key))
+        keys_out.append((_ch, _creative_image_key(str(record.get("이름") or "")), target_key))
     if not rows_out:
         st.warning("캠페인이 합쳐졌거나 미확인인 행입니다. 캠페인별 행에서 상태를 선택해주세요.")
         return
@@ -24504,6 +24505,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 body.append(_gc_row_html(r, r["_media"],
                                          img_url=(url if show_img else None), show_img=show_img))
                 recs.append(_gc_row_record(r, r["_media"], img_url=url))
+                recs[-1]["_ch"] = _tab_of(r) if _multi else label   # ON/OFF 저장할 매체 탭
             # 매체에는 있는데 GA에서 못 찾은 소재를 한 줄로 모은다.
             #
             # 이 표는 'GA 줄이 있어야' 나오는 구조라, 매체 실적만 있고 GA 유입이 안 잡힌
@@ -24546,6 +24548,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     body.append(_gc_row_html(_row, _m_un, "gc-unmatched",
                                              img_url=_url, show_img=show_img))
                     recs.append(_gc_row_record(_row, _m_un, img_url=_url))
+                    recs[-1]["_ch"] = _tab_of(None, m) if _multi else label
 
             tot_r = rows[[c for c in ("sessions", "signup", "conv", "rev") if c in rows.columns]].sum()
             tot_r["key"] = "TOTAL"
@@ -24617,7 +24620,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                          for i, h in enumerate(_head))
             # ON/OFF 직접 체크 — GFA만이 아니라 **모든 매체**. API로 받은 상태(메타·구글 등)는
             # 그대로 보여주고, 직접 바꾸면 그 값이 우선한다(판정·엑셀에도 반영).
-            _inline_onoff = (level == "소재" and not _multi and bool(recs)
+            # 디바이스 TOTAL(PC+MO)에서도 고를 수 있게 — 줄마다 원래 탭(PC/MO)으로 저장한다
+            _inline_onoff = (level == "소재" and (not _multi or bool(_combo)) and bool(recs)
                              and len(recs) == len(body))
             if _inline_onoff:
                 body = [_gc_inline_onoff_row(h, i, recs[i]) for i, h in enumerate(body)]
