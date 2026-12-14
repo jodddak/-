@@ -12529,7 +12529,7 @@ def fetch_kakao_moment_creative_device(start: date, end: date) -> dict:
     acct = str(cfg["ad_account_id"]).strip()
     sess = requests.Session()
     sess.headers.update({"Authorization": f"Bearer {_kakao_access_token(cfg)}", "adAccountId": acct})
-    info = {}
+    info, grp = {}, {}
     for cp in _kakao_list(sess, "campaigns"):
         if cp.get("id") is None:
             continue
@@ -12541,6 +12541,7 @@ def fetch_kakao_moment_creative_device(start: date, end: date) -> dict:
             for cr in _kakao_list(sess, "creatives", {"adGroupId": ag["id"]}):
                 if cr.get("id") is not None:
                     info[str(cr["id"])] = str(cr.get("name") or cr["id"]).strip()
+                    grp[str(cr["id"])] = (str(cp.get("name") or "").strip(), str(ag.get("name") or "").strip())
     out = {}
     ids, first = list(info), True
     for i in range(0, len(ids), 100):
@@ -12564,10 +12565,13 @@ def fetch_kakao_moment_creative_device(start: date, end: date) -> dict:
                 dv = str(dims.get("device_type") or dims.get("deviceType") or "").upper()
                 k = "PC" if "PC" in dv else "MO"
                 m = d0.get("metrics") or {}
-                o = out.setdefault(info[crid], {"PC": [0.0, 0.0, 0.0], "MO": [0.0, 0.0, 0.0]})[k]
-                o[0] += float(m.get("imp") or 0)
-                o[1] += float(m.get("click") or 0)
-                o[2] += float(m.get("cost") or 0)
+                # 소재 이름 합계 + (소재, 캠페인, 광고그룹)별 — 같은 소재가 여러 광고그룹에 있으면
+                # 그룹마다 PC/MO 비중이 다르다(윈터페스티벌 PC는 방문자180일_윈터3 한 그룹만 집행).
+                for _key in (info[crid], ("__grp__", info[crid]) + grp.get(crid, ("", ""))):
+                    o = out.setdefault(_key, {"PC": [0.0, 0.0, 0.0], "MO": [0.0, 0.0, 0.0]})[k]
+                    o[0] += float(m.get("imp") or 0)
+                    o[1] += float(m.get("click") or 0)
+                    o[2] += float(m.get("cost") or 0)
             cs = ce + timedelta(days=1)
     return out
 
@@ -12637,14 +12641,20 @@ def _gc_kakao_device_scale(ad_creative: pd.DataFrame, d: pd.DataFrame, start: da
             for j, (col, k) in enumerate((("impressions", "imp"), ("clicks", "clk"), ("cost_incl_vat", "cost"))):
                 if col not in a.columns:
                     continue
-                def _sh(nm, j=j, k=k):
-                    v = cdev.get(str(nm).strip())
-                    if v:
-                        tot = v["PC"][j] + v["MO"][j]
-                        if tot > 0:
-                            return v[dev][j] / tot
+                def _sh(nm, cp="", ag="", j=j, k=k):
+                    # 광고그룹 단위 비중을 먼저 — 없으면 소재 이름 합계 — 없으면 계정 비중
+                    for v in (cdev.get(("__grp__", str(nm).strip(), str(cp or "").strip(), _creative_adset_label(ag).strip())),
+                              cdev.get(str(nm).strip())):
+                        if v:
+                            tot = v["PC"][j] + v["MO"][j]
+                            if tot > 0:
+                                return v[dev][j] / tot
                     return _acct_share(k)
-                sh = a.loc[_m, "creative"].map(_sh)
+                _cps = a.loc[_m, "campaign"] if "campaign" in a.columns else pd.Series("", index=a.index[_m])
+                _ags = a.loc[_m, "adset"] if "adset" in a.columns else pd.Series("", index=a.index[_m])
+                sh = pd.Series([_sh(nm, cp, ag) for nm, cp, ag in
+                                zip(a.loc[_m, "creative"], _cps.fillna(""), _ags.fillna(""))],
+                               index=a.index[_m])
                 a[col] = pd.to_numeric(a[col], errors="coerce").fillna(0).astype(float)
                 a.loc[_m, col] = pd.to_numeric(a.loc[_m, col], errors="coerce").fillna(0) * sh
             ad_creative = a
