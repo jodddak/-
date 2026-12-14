@@ -23792,6 +23792,10 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             # 매체가 안 붙은 GA 줄(utm 앞부분 '의류관심타겟')은 광고 목록에서 그 소재가 실제로
             # 들어 있는 광고세트(의류관심타겟_261001)로 이름을 맞춘다 — 버튼이 둘로 쪼개지지 않게.
             _ads_lbl = (_status_map or {}).get(("__ads__", label), [])
+            # 카카오모먼트 PC/MO 탭 — 다른 기기 캠페인(_MO/_PC)의 광고는 그룹 켜짐/꺼짐 판단에서 뺀다
+            if label == KAKAO_MOMENT_CHANNEL and _gc_kdev:
+                _ads_lbl = [a for a in _ads_lbl
+                            if _kakao_campaign_device(a.get("campaign")) in (None, _gc_kdev)]
             _google_campaign_names = set()
             if label == "구글":
                 for _k, _m in media_map.items():
