@@ -15713,7 +15713,7 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
         _bi = max((i for i, v in enumerate(t["ROAS"]) if v is not None and v == v), key=lambda i: t["ROAS"].iloc[i])
         fig.add_annotation(x=x[_bi], y=t["ROAS"].iloc[_bi], yref="y2", yanchor="bottom",
                            yshift=12, showarrow=False,
-                           text=f"  최고 ROAS {t['ROAS'].iloc[_bi]:,.0f}%  ",
+                           text=f"\u00a0\u00a0\u00a0최고 ROAS {t['ROAS'].iloc[_bi]:,.0f}%\u00a0\u00a0\u00a0",
                            font=dict(size=13, color="white", family=FONT),
                            bgcolor=BLUE, bordercolor=BLUE, borderpad=7, borderwidth=1)
     fig.update_layout(
