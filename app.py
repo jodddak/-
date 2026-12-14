@@ -16304,73 +16304,92 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
         + ('<input type="checkbox" class="cp-chkall" title="전체 선택">' if h == "구분" else "")
         + f'{h}<span class="cp-ar">&#8645;</span></th>'
         for h in heads)
-    # GFA_자사몰은 합계 줄 아래에 PC / MO 하위 줄을 붙인다 (예산은 합계 줄에만).
-    _gfa_subs, _gfa_approx = {}, False
-    try:
-        _gp = view[view["매체"] == GFA_OWN_MEDIA]
-        if not _gp.empty:
-            _subs = _cp_gfa_device_split(mst, _gp.iloc[0].to_dict(), start, end)
-            if _subs:
-                _gfa_subs[GFA_OWN_MEDIA] = _subs
-                _gfa_approx = any(s.get("_approx") for s in _subs)
-    except Exception as _e:
-        st.caption(f"GFA PC/MO 하위 줄을 못 만들었습니다 — {str(_e)[:120]}")
-    # 카카오모먼트도 PC/MO로 펼친다(카카오 API DEVICE_TYPE + GA4 기기, 2026-11-23 요청)
-    try:
-        _gk = view[view["매체"] == KAKAO_MOMENT_CHANNEL]
-        if not _gk.empty:
-            _ks = _cp_kakao_device_split(mst, _gk.iloc[0].to_dict(), start, min(end, kst_today()))
-            if _ks:
-                _gfa_subs[KAKAO_MOMENT_CHANNEL] = _ks
-    except Exception as _e:
-        st.caption(f"카카오모먼트 PC/MO 하위 줄을 못 만들었습니다 — {str(_e)[:200]}")
-    # 네이버 쇼핑검색광고도 PC/MO로 펼친다(검색광고 API 캠페인 '- PC'·'- MO', 2026-11-20 요청)
-    try:
-        _gs = view[view["매체"] == "네이버 쇼핑검색광고"]
-        if not _gs.empty:
-            _ss2 = _cp_shopping_device_split(_gs.iloc[0].to_dict(), start, min(end, kst_today()))
-            if _ss2:
-                _gfa_subs["네이버 쇼핑검색광고"] = _ss2
-    except Exception as _e:
-        st.caption(f"쇼핑검색 PC/MO 하위 줄을 못 만들었습니다 — {str(_e)[:120]}")
-    # GFA_외부몰도 자사몰처럼 PC/MO · 신규/리타겟으로 펼친다(업로드한 GFA 리포트 기준)
-    try:
-        _ge = view[view["매체"] == GFA_EXT_MEDIA]
-        if not _ge.empty:
-            _es = _cp_ext_report_split(_ge.iloc[0].to_dict(), "dev", start, end)
-            if _es:
-                _gfa_subs[GFA_EXT_MEDIA] = _es
-    except Exception as _e:
-        st.caption(f"GFA 외부몰 PC/MO 하위 줄을 못 만들었습니다 — {str(_e)[:120]}")
-    # 신규/리타겟 하위 줄 — GFA_자사몰 · GFA_애드부스트 · 메타
+    # ── 하위 줄(PC/MO · 신규/리타겟)은 '▸ 보기'를 누른 매체만 계산한다 (2026-12-14) ──
+    # 예전엔 매번 전 매체 하위 줄을 다 계산해 첫 화면이 13.7초 중 8.4초를 여기서 썼다.
+    # 누른 매체·종류는 이 기간 동안 기억하고(세션), 계산 결과는 부모 줄 숫자가 같으면 다시 안 돈다.
+    # 병렬로 돌리면 메모리가 넘쳐 앱이 죽었다(2026-12-14 오전) → 순차로만 계산한다.
+    _CP_DEV_MEDIA = (GFA_OWN_MEDIA, KAKAO_MOMENT_CHANNEL, "네이버 쇼핑검색광고", GFA_EXT_MEDIA)
+    _CP_SEG_ALL = tuple(list(CP_SEG_MEDIA) + list(CP_SEG_CUSTOM) + [GFA_EXT_MEDIA])
+    _present = set(view["매체"].astype(str))
+    _eligible = ({(m, "dev") for m in _CP_DEV_MEDIA if m in _present}
+                 | {(m, "seg") for m in _CP_SEG_ALL if m in _present})
+    _req_all = st.session_state.setdefault("cp_sub_req", {})
+    _req = _req_all.setdefault((start, end), set())
+    _open_now = None
+    _evt = st.session_state.get("cp_tbl")
+    if isinstance(_evt, dict) and _evt.get("nonce") and _evt.get("nonce") != st.session_state.get("cp_tbl_nonce"):
+        st.session_state["cp_tbl_nonce"] = _evt.get("nonce")
+        if _evt.get("media") == "*":
+            _req |= _eligible
+        elif (_evt.get("media"), _evt.get("kind")) in _eligible:
+            _req.add((_evt.get("media"), _evt.get("kind")))
+            _open_now = (_evt.get("media"), _evt.get("kind"))
+    _sub_cache = st.session_state.setdefault("cp_sub_cache", {})
+    if len(_sub_cache) > 200:
+        _sub_cache.clear()
+
+    def _cp_sub(media, kind, fn):
+        """(매체, 종류) 하위 줄 — 요청된 것만 계산, 부모 줄 숫자가 같으면 저장해 둔 값."""
+        if (media, kind) not in _req:
+            return None
+        _pr = view[view["매체"] == media]
+        if _pr.empty:
+            return None
+        p = _pr.iloc[0].to_dict()
+        ck = (start, end, media, kind, round(float(p.get("비용") or 0)), round(float(p.get("GA매출") or 0)),
+              round(float(p.get("노출") or 0)))
+        if ck not in _sub_cache:
+            _sub_cache[ck] = fn(p) or []
+        return _sub_cache[ck]
+
+    _gfa_subs, _gfa_approx, _sub_loaded = {}, False, set()
+    for _m, _fn in ((GFA_OWN_MEDIA, lambda p: _cp_gfa_device_split(mst, p, start, end)),
+                    (KAKAO_MOMENT_CHANNEL, lambda p: _cp_kakao_device_split(mst, p, start, min(end, kst_today()))),
+                    ("네이버 쇼핑검색광고", lambda p: _cp_shopping_device_split(p, start, min(end, kst_today()))),
+                    (GFA_EXT_MEDIA, lambda p: _cp_ext_report_split(p, "dev", start, end))):
+        try:
+            _r = _cp_sub(_m, "dev", _fn)
+            if _r is not None:
+                _sub_loaded.add((_m, "dev"))
+                if _r:
+                    _gfa_subs[_m] = _r
+                    if _m == GFA_OWN_MEDIA:
+                        _gfa_approx = any(x.get("_approx") for x in _r)
+        except Exception as _e:
+            st.caption(f"{_m} PC/MO 하위 줄을 못 만들었습니다 — {str(_e)[:160]}")
     _seg_subs = {}
     for _sm in list(CP_SEG_MEDIA) + list(CP_SEG_CUSTOM):
         try:
-            _sp = view[view["매체"] == _sm]
-            if not _sp.empty:
-                _ss = _cp_seg_split(mst, _sp.iloc[0].to_dict(), _sm, start, end)
-                if _ss:
-                    _seg_subs[_sm] = _ss
-                    _cust = CP_SEG_CUSTOM.get(_sm)
-                    if _cust and not any((x.get("비용") or 0) > 0 for x in _ss
-                                         if x["매체"] in [n for n, _ in _cust[1]]):
-                        st.caption(f"⚠️ {_sm} {_cust[0]} 광고비를 못 나눴습니다 — 받은 묶음 이름: "
-                                   f"{st.session_state.get(f'cp_seg_names_{_sm}')} · 응답 키: "
-                                   f"{st.session_state.get('cp_criteo_adset_keys')}")
+            _ss = _cp_sub(_sm, "seg", lambda p, _sm=_sm: _cp_seg_split(mst, p, _sm, start, end))
+            if _ss is not None:
+                _sub_loaded.add((_sm, "seg"))
+            if _ss:
+                _seg_subs[_sm] = _ss
+                _cust = CP_SEG_CUSTOM.get(_sm)
+                if _cust and not any((x.get("비용") or 0) > 0 for x in _ss
+                                     if x["매체"] in [n for n, _ in _cust[1]]):
+                    st.caption(f"⚠️ {_sm} {_cust[0]} 광고비를 못 나눴습니다 — 받은 묶음 이름: "
+                               f"{st.session_state.get(f'cp_seg_names_{_sm}')} · 응답 키: "
+                               f"{st.session_state.get('cp_criteo_adset_keys')}")
         except Exception as _e:
             st.caption(f"{_sm} 신규/리타겟 하위 줄을 못 만들었습니다 — {str(_e)[:120]}")
     try:
-        _ge = view[view["매체"] == GFA_EXT_MEDIA]
-        if not _ge.empty:
-            _es = _cp_ext_report_split(_ge.iloc[0].to_dict(), "seg", start, end)
-            if _es:
-                _seg_subs[GFA_EXT_MEDIA] = _es
+        _es = _cp_sub(GFA_EXT_MEDIA, "seg", lambda p: _cp_ext_report_split(p, "seg", start, end))
+        if _es is not None:
+            _sub_loaded.add((GFA_EXT_MEDIA, "seg"))
+        if _es:
+            _seg_subs[GFA_EXT_MEDIA] = _es
     except Exception as _e:
         st.caption(f"GFA 외부몰 신규/리타겟 하위 줄을 못 만들었습니다 — {str(_e)[:120]}")
 
     def _sub_rows_html(parent_name, subs, kind="dev"):
         mute = '<span class="cp-mute">—</span>'
         rows = []
+        _disp = "" if _open_now == (parent_name, kind) else "display:none"
+        if not subs:   # 눌러서 계산했는데 나눌 근거가 없을 때 — 아무것도 안 펼쳐지면 고장으로 보인다
+            return (f'<tr class="cp-subrow" data-parent="{parent_name}" data-kind="{kind}" style="{_disp}">'
+                    f'<td class="l"></td><td class="l m cp-subname" colspan="13" style="color:#9ca3af">'
+                    f'└ 이 기간엔 나눌 근거(캠페인·리포트)가 없습니다</td></tr>')
         for s in subs:
             _imp, _clk, _cost = s["노출"], s["클릭"], s["비용"]
             _ctr = (_clk / _imp * 100) if (_imp and _clk is not None) else None
@@ -16384,7 +16403,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
             _su = s.get("회원가입")
             _cpsu = (_cost / _su) if (_su and _cost is not None) else None
             rows.append(
-                f'<tr class="cp-subrow" data-parent="{parent_name}" data-kind="{kind}" style="display:none">'
+                f'<tr class="cp-subrow" data-parent="{parent_name}" data-kind="{kind}" style="{_disp}">'
                 f'<td class="l"></td>'
                 f'<td class="l m cp-subname">└ {s["매체"]}</td>'
                 f'<td data-v="{dv(_imp)}">{fmt_i(_imp)}</td>'
@@ -16428,13 +16447,18 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
                 cls = "cp-pill zero"
             pace_v = f'<span class="{cls}">{r["예산 소진율"]:.1f}%</span>'
         src = AD_SPEND_SOURCE_LABEL.get(r["_src"], "")
-        _has_sub = r["매체"] in _gfa_subs or r["매체"] in _seg_subs
-        _seg_btn = (CP_SEG_CUSTOM.get(r["매체"]) or ("신규/리타겟",))[0]
-        # 하위 줄 버튼 — PC/MO 보기 · 신규/리타겟 보기 (누르면 펼침, 다시 누르면 접힘)
-        _tog = (('<span class="cp-tog" data-kind="dev">▸ PC/MO 보기</span>'
-                 if r["매체"] in _gfa_subs else "")
-                + (f'<span class="cp-tog" data-kind="seg" data-lbl="{_seg_btn}">▸ {_seg_btn} 보기</span>'
-                   if r["매체"] in _seg_subs else ""))
+        _m0 = r["매체"]
+        _has_sub = (_m0, "dev") in _eligible or (_m0, "seg") in _eligible
+        _seg_btn = (CP_SEG_CUSTOM.get(_m0) or ("신규/리타겟",))[0]
+        # 하위 줄 버튼 — PC/MO 보기 · 신규/리타겟 보기 (누르면 펼침, 다시 누르면 접힘).
+        # 아직 계산 안 한 매체는 누르면 그때 계산한다(data-loaded=0).
+        def _tg(kind, lbl):
+            _on = _open_now == (_m0, kind)
+            _ld = "1" if (_m0, kind) in _sub_loaded else "0"
+            return (f'<span class="cp-tog" data-kind="{kind}" data-lbl="{lbl}" data-loaded="{_ld}">'
+                    f'{"▾" if _on else "▸"} {lbl} {"접기" if _on else "보기"}</span>')
+        _tog = ((_tg("dev", "PC/MO") if (_m0, "dev") in _eligible else "")
+                + (_tg("seg", _seg_btn) if (_m0, "seg") in _eligible else ""))
         # 출처(네이버 API 등)는 매체명 옆에 한 줄로 붙인다 — 두 줄로 쌓으면 표가 쓸데없이 길어진다
         sub = (f'<span class="cp-src">{src}</span>' if src else "") + \
               (f'<span class="cp-src">{_tog}</span>' if _tog else "")
@@ -16463,10 +16487,10 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
             f'<td data-v="{nn(r["GA ROAS"]):.2f}">{roas_v}</td>'
             f'<td data-v="{r["월예산"]:.0f}">{bud}</td>'
             f'<td data-v="{nn(r["예산 소진율"]):.2f}">{pace_v}</td></tr>')
-        if r["매체"] in _gfa_subs:
-            body.append(_sub_rows_html(r["매체"], _gfa_subs[r["매체"]], "dev"))
-        if r["매체"] in _seg_subs:
-            body.append(_sub_rows_html(r["매체"], _seg_subs[r["매체"]], "seg"))
+        if (_m0, "dev") in _sub_loaded:
+            body.append(_sub_rows_html(_m0, _gfa_subs.get(_m0) or [], "dev"))
+        if (_m0, "seg") in _sub_loaded:
+            body.append(_sub_rows_html(_m0, _seg_subs.get(_m0) or [], "seg"))
     if _idle_names:
         body.append('<tr class="cp-idle-note"><td class="l" colspan="14" style="color:#9ca3af;'
                     'font-size:11px;padding:6px 10px">이번 기간 집행 없는 매체 '
@@ -16506,9 +16530,12 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
                                 for x in _scopes_here)
                       + '</div>')
 
+    _not_loaded = _eligible - _sub_loaded
     note = (
         '<div class="cp-note">'
-        '· 표 머리글을 누르면 그 열로 정렬됩니다(한 번 더 누르면 반대 방향). 합계행은 항상 맨 아래입니다.<br>'
+        + (f'<span class="cp-tog cp-loadall" data-loaded="0">▸ 모든 매체 PC/MO·신규/리타겟 한 번에 불러오기 '
+           f'({len(_not_loaded)}개 · 10초 안팎)</span><br>' if _not_loaded else '')
+        + '· 표 머리글을 누르면 그 열로 정렬됩니다(한 번 더 누르면 반대 방향). 합계행은 항상 맨 아래입니다.<br>'
         '· 노출·클릭·광고비는 <b>매체 API 실집행</b>, 구매·매출은 <b>GA4</b> 기준입니다. '
         '매체 자체 전환수는 매체마다 집계 기준이 달라 서로 더할 수 없어 쓰지 않습니다.<br>'
         '· 네이버 브랜드검색은 정액(보장형) 상품이라 API가 집행액을 안 줍니다 — 노출·클릭만 API에서 오고 '
@@ -16657,6 +16684,12 @@ tr.cp-selrow td{background:#EAF0FF;font-weight:800;color:#1E3A8A;border-top:2px 
       var tr = t.closest('tr'), name = tr.getAttribute('data-name'), kind = t.getAttribute('data-kind')||'dev';
       var all = document.querySelectorAll('tr.cp-subrow[data-parent="' + name + '"]');
       var mine = Array.prototype.filter.call(all, function(s){ return (s.getAttribute('data-kind')||'dev') === kind; });
+      if(!mine.length && t.getAttribute('data-loaded')!=='1'){
+        // 아직 계산 안 한 하위 줄 — 서버에 요청(그 매체만 계산해 펼친 채로 다시 그린다)
+        t.textContent='⏳ 불러오는 중…';
+        try{ send('streamlit:setComponentValue',{value:{media:name,kind:kind,nonce:Date.now()+'-'+Math.random()},dataType:'json'}); }catch(e){}
+        return;
+      }
       var open = mine.length && mine[0].style.display === 'none';
       Array.prototype.forEach.call(all, function(s){ s.style.display = 'none'; });
       Array.prototype.forEach.call(mine, function(s){ s.style.display = open ? '' : 'none'; });
@@ -16664,6 +16697,12 @@ tr.cp-selrow td{background:#EAF0FF;font-weight:800;color:#1E3A8A;border-top:2px 
         var k=o.getAttribute('data-kind')||'dev', on=(open && k===kind), l=o.getAttribute('data-lbl');
         o.textContent = l ? ((on?'▾ ':'▸ ') + l + (on?' 접기':' 보기')) : LBL[k][on?1:0]; });
       setTimeout(fitNow, 30);
+    });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('.cp-loadall'), function(b){
+    b.addEventListener('click', function(){
+      b.textContent='⏳ 모든 하위 줄 불러오는 중…';
+      try{ send('streamlit:setComponentValue',{value:{media:'*',kind:'*',nonce:Date.now()+'-'+Math.random()},dataType:'json'}); }catch(e){}
     });
   });
 })();
@@ -16796,7 +16835,7 @@ tr.cp-selrow td{background:#EAF0FF;font-weight:800;color:#1E3A8A;border-top:2px 
   setTimeout(fit, 80); setTimeout(fit, 400);
 })();
 </script>"""
-    st.components.v1.html(html, height=_h, scrolling=False)
+    _cp_table_component()(html=html, height=_h, key="cp_tbl", default=None)
 
     if _n_warn or _n_info:
         _lbl = "🔔 알림 · 보정 내역"
@@ -22122,6 +22161,38 @@ _cp_page_fragment = (st.fragment(render_channel_performance_page) if hasattr(st,
                      else render_channel_performance_page)
 _gc_status_table = (st.fragment(_gc_status_table_body) if hasattr(st, "fragment")
                     else _gc_status_table_body)
+
+
+@st.cache_resource
+def _cp_table_component():
+    """채널 성과 표 틀 — components.html과 같게 HTML을 통째로 그리되, 표 안에서 값을 돌려보낼 수 있다
+    (하위 줄 '▸ 보기'를 누르면 그 매체만 서버에서 계산). 새로 그릴 때마다 통째로 바꾸고 스크립트를 다시
+    돌려, 이벤트가 두 번 붙지 않게 한다."""
+    import tempfile
+    from pathlib import Path
+    folder = Path(tempfile.mkdtemp(prefix="stco_cptbl_"))
+    page = """<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0"><div id="root" style="display:flow-root"></div>
+<script>
+function send(type, data){parent.postMessage(Object.assign({isStreamlitMessage:true,type:type},data||{}),'*');}
+var lastHtml=null,lastH=null;
+function fit(){var r=document.getElementById('root');if(!r)return;var h=Math.ceil(r.getBoundingClientRect().height)+12;
+ if(h>40&&h!==lastH){lastH=h;send('streamlit:setFrameHeight',{height:h});}}
+if(window.ResizeObserver){new ResizeObserver(function(){setTimeout(fit,20);}).observe(document.getElementById('root'));}
+document.addEventListener('click',function(){setTimeout(fit,60);setTimeout(fit,400);},true);
+setInterval(fit,1000);
+window.addEventListener('message',function(event){
+ if(event.data.type!=='streamlit:render')return;
+ var args=event.data.args, root=document.getElementById('root');
+ if(lastHtml!==args.html){
+  root.innerHTML=args.html; lastHtml=args.html;
+  root.querySelectorAll('script').forEach(function(old){var sc=document.createElement('script');sc.textContent=old.textContent;old.replaceWith(sc);});
+ }
+ if(lastH===null){send('streamlit:setFrameHeight',{height:args.height});}
+ setTimeout(fit,50);setTimeout(fit,400);
+});send('streamlit:componentReady',{apiVersion:1});
+</script></body></html>"""
+    (folder / 'index.html').write_text(page, encoding='utf-8')
+    return st.components.v1.declare_component("stco_cp_table", path=str(folder))
 
 
 @st.cache_resource
