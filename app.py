@@ -25105,7 +25105,9 @@ def render_ga_channel_funnel_page(
         st.session_state["fv4_synced"] = True
         _gd0 = ga_daily
         _bg_start("ga_channel", lambda: sync_ga4_channel_daily(_gd0, lookup), ["ga_channel_daily"])
+    _perf("퍼널:GA채널판정")
     _cre_note = _auto_sync_ga_creative()
+    _perf("퍼널:소재GA판정")
     if _cre_note:
         sync_note = (sync_note + " · " if sync_note else "") + _cre_note
 
@@ -25121,6 +25123,7 @@ def render_ga_channel_funnel_page(
         _sp0 = ad_spend
         _bg_start("ad_spend", lambda: sync_ad_spend(_sp0), ["ad_spend_daily"])
 
+    _perf("퍼널:광고비판정")
     # GA4 API로 받은 데이터가 있으면 그걸 우선 쓰고, 없으면 기존 엑셀 업로드분으로 폴백한다.
     ga_source_label = "GA4 API(자동)"
     if ga_daily is not None and not ga_daily.empty:
@@ -25132,6 +25135,7 @@ def render_ga_channel_funnel_page(
         ga_source_label = "GA 엑셀 업로드(수동)"
         if callable(ga_channel_inflow):
             ga_channel_inflow = ga_channel_inflow()
+    _perf("퍼널:GA유입계산")
     if ga_channel_inflow is None:
         ga_channel_inflow = pd.DataFrame()
 
