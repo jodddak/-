@@ -8935,7 +8935,45 @@ def ga_inflow_source(ga_daily: pd.DataFrame, excel_inflow, lookup: dict = None) 
     return excel_inflow if excel_inflow is not None else pd.DataFrame()
 
 
+def _df_sig(df) -> tuple:
+    """표가 바뀌었는지 싸게 알아보는 서명(행 수 · 마지막 저장 시각 · 매출 합)."""
+    if df is None or getattr(df, "empty", True):
+        return (0,)
+    try:
+        up = str(df["uploaded_at"].max()) if "uploaded_at" in df.columns else ""
+        rv = float(pd.to_numeric(df["revenue"], errors="coerce").sum()) if "revenue" in df.columns else 0.0
+        return (len(df), tuple(df.columns), up, round(rv, 2))
+    except Exception:
+        return (len(df), id(df))
+
+
+@st.cache_resource(show_spinner=False)
+def _ga_adj_memo() -> dict:
+    return {}
+
+
 def _ga_daily_team_adjusted(ga_daily: pd.DataFrame, lookup: dict = None) -> pd.DataFrame:
+    """_ga_daily_team_adjusted_impl 결과를 표가 안 바뀌면 다시 계산하지 않는다(2026-12-14: 채널 퍼널
+    첫 화면에서 이 계산만 4초 걸렸다 — 소재 GA 전체를 행마다 훑는다)."""
+    if ga_daily is None or ga_daily.empty:
+        return ga_daily
+    try:
+        cre = load_table("ga_creative_daily")
+        key = (_df_sig(ga_daily), _df_sig(cre),
+               tuple(sorted((str(k), str(v)) for k, v in (lookup or {}).items())))
+    except Exception:
+        return _ga_daily_team_adjusted_impl(ga_daily, lookup)
+    memo = _ga_adj_memo()
+    hit = memo.get(key)
+    if hit is None:
+        hit = _ga_daily_team_adjusted_impl(ga_daily, lookup)
+        if len(memo) > 8:
+            memo.clear()
+        memo[key] = hit
+    return hit.copy() if hit is not None else hit
+
+
+def _ga_daily_team_adjusted_impl(ga_daily: pd.DataFrame, lookup: dict = None) -> pd.DataFrame:
     """ga_channel_daily(소스/매체 단위)에서 **다른 팀 캠페인 매출을 빼고, 애드부스트로
     잘못 들어온 매출을 옮긴** 사본. 채널 성과(cp_ga_map_adjusted)와 같은 기준을 퍼널에도 쓰려고.
 
