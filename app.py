@@ -15713,18 +15713,18 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
         _bi = max((i for i, v in enumerate(t["ROAS"]) if v is not None and v == v), key=lambda i: t["ROAS"].iloc[i])
         fig.add_annotation(x=x[_bi], y=t["ROAS"].iloc[_bi], yref="y2", yanchor="bottom",
                            yshift=12, showarrow=False,
-                           text=f"<b>최고 ROAS {t['ROAS'].iloc[_bi]:,.0f}%</b>",
-                           font=dict(size=12, color="white", family=FONT),
-                           bgcolor=BLUE, bordercolor=BLUE, borderpad=6, borderwidth=1)
+                           text=f"  최고 ROAS {t['ROAS'].iloc[_bi]:,.0f}%  ",
+                           font=dict(size=13, color="white", family=FONT),
+                           bgcolor=BLUE, bordercolor=BLUE, borderpad=7, borderwidth=1)
     fig.update_layout(
         title=dict(text=(f"<b>{title}</b>" + ("" if compact else
                          f"<br><span style='font-size:12px;color:{SUB}'>막대 = 매출(원, PC·MO) · 선 = ROAS</span>")),
                    font=dict(size=15 if compact else 19, color=INK, family=FONT),
                    x=0.5 if not compact else 0, xanchor="center" if not compact else "left",
                    y=0.97 if not compact else 0.95, yref="container"),
-        barmode="stack", height=height + (160 if not compact else 0), barcornerradius=6,
+        barmode="stack", height=height + (200 if not compact else 0), barcornerradius=6,
         font=dict(family=FONT, color=SUB),
-        margin=dict(l=10, r=10, t=110 if not compact else 40, b=10), plot_bgcolor="white", paper_bgcolor="white",
+        margin=dict(l=10, r=64 if not compact else 52, t=86 if not compact else 40, b=10), plot_bgcolor="white", paper_bgcolor="white",
         legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="center", x=0.5,
                     font=dict(size=12, color=INK, family=FONT), traceorder="normal", itemsizing="constant",
                     entrywidth=130, entrywidthmode="pixels"),
