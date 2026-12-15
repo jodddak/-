@@ -15680,7 +15680,7 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
         _nm = f"매출 {k}" if k != "기기 미구분" else "매출 (기기 미구분)"
         fig.add_bar(x=x, y=t[k], name=_nm,
                     marker=dict(color=MT_COLORS[k], opacity=op, line=dict(width=0)),
-                    hovertemplate=_nm + " %{y:,.0f}원<extra></extra>")
+                    hoverinfo="skip")
     _roas = [v for v in t["ROAS"] if v is not None and v == v]
     _best = max(_roas) if _roas else None
     # ROAS 숫자는 선의 점 위에 붙인다(막대 위가 아니라). 최고 ROAS는 굵게. 칸이 많으면(16칸 초과) 생략.
@@ -15694,9 +15694,23 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
                     line=dict(color=BLUE, width=2.5 if not compact else 2),
                     marker=dict(size=(9 if n <= 16 else 6) if not compact else 6, color="white",
                                 line=dict(color=BLUE, width=2.5 if not compact else 2)),
-                    customdata=cd, connectgaps=True,
-                    hovertemplate=("<b>ROAS %{customdata[2]:,.0f}%</b><br>매출 %{customdata[1]:,.0f}원"
-                                   "<br>광고비 %{customdata[0]:,.0f}원<br>구매 %{customdata[3]:,.0f}건<extra></extra>"))
+                    connectgaps=True, hoverinfo="skip")
+    # 마우스 설명 — 한 칸에 하나만(2026-12-15 요청 순서): 광고비 → PC 매출 → MO 매출 → TOTAL 매출 → 구매 → ROAS.
+    # 막대·선마다 따로 뜨면 같은 숫자가 겹치고, 글꼴 폭 계산 차이로 오른쪽이 잘렸다 → 보이지 않는 점 하나에 모으고,
+    # 줄 끝에 빈칸을 덧대 잘리지 않게 한다.
+    _pad = "\u00a0\u00a0"
+    _tips = []
+    for _, r in t.iterrows():
+        _lines = [f"광고비 {r['광고비']:,.0f}원", f"PC 매출 {r['PC']:,.0f}원", f"MO 매출 {r['MO']:,.0f}원"]
+        if float(r["기기 미구분"] or 0) > 0:
+            _lines.append(f"기기 미구분 매출 {r['기기 미구분']:,.0f}원")
+        _lines += [f"<b>TOTAL 매출 {r['매출']:,.0f}원</b>", f"구매 {r['구매']:,.0f}건",
+                   (f"<b>ROAS {r['ROAS']:,.0f}%</b>" if r["ROAS"] is not None and r["ROAS"] == r["ROAS"]
+                    else "ROAS — (광고비 1,000원 미만)")]
+        _tips.append("<br>".join(l + _pad for l in _lines))
+    fig.add_scatter(x=x, y=[float(a) for a in (t["PC"] + t["MO"] + t["기기 미구분"])],
+                    mode="markers", marker=dict(size=18, opacity=0), showlegend=False, name="",
+                    text=_tips, hovertemplate="<b>%{x}</b><br>%{text}<extra></extra>")
     _rmax = max(_roas + [OPS_KPI_ROAS_LOW]) * (1.45 if not compact else 1.3)
     _bar_top = [float(a) for a in (t["PC"] + t["MO"] + t["기기 미구분"])]
     _ymax = (max(_bar_top) if _bar_top else 0) * (2.1 if not compact else 1.15) or 1
@@ -15745,8 +15759,10 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
                     entrywidth=130, entrywidthmode="pixels"),
         xaxis=dict(automargin=False, type="category", showgrid=False, showline=True, linecolor="#DEE2E6",
                    ticks="", tickangle=(0 if n <= 12 else -40), tickfont=dict(size=12 if not compact else 10, color="#495057")),
-        showlegend=not compact, hovermode="x unified" if not compact else "closest",
-        hoverlabel=dict(bgcolor="white", bordercolor="#DEE2E6", font=dict(family=FONT, color=INK)),
+        showlegend=not compact, hovermode="x",
+        hoverlabel=dict(bgcolor="white", bordercolor="#DEE2E6", align="left",
+                        font=dict(family="'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', sans-serif",
+                                  size=12, color=INK)),
         # 매출 축은 백만원 대신 **원 단위 전체 금액**(2026-12-14 요청)
         yaxis=dict(title=None, gridcolor=GRID, griddash="solid", zeroline=False, tickformat=",.0f",
                    ticksuffix="원", range=[0, _ymax], automargin=False,
@@ -15808,6 +15824,44 @@ def _mt_natural_end(unit: str, bs: date) -> date:
     return bs
 
 
+def _mt_controls_css():
+    """매출·ROAS 추이 버튼 모양(2026-12-15 요청, 참고 UI: 회색 바탕 묶음 + 고른 칸만 흰 알약/색).
+    이 페이지 버튼만 바꾼다(.st-key-mt_*_box 안). 구분은 고르면 색이 들어간다:
+    TOTAL 검정 · 자사몰 초록 · 외부몰 파랑 · 제로라운지 보라."""
+    st.markdown("""<style>
+.st-key-mt_unit_box div[data-testid="stButtonGroup"] > div,
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] > div,
+.st-key-mt_media_box div[data-testid="stButtonGroup"] > div{
+  background:#EEF0F3 !important; border-radius:14px !important; padding:4px !important;
+  gap:2px !important; width:fit-content !important; max-width:100% !important; flex-wrap:wrap !important;}
+.st-key-mt_unit_box div[data-testid="stButtonGroup"] button,
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] button,
+.st-key-mt_media_box div[data-testid="stButtonGroup"] button{
+  border:none !important; background:transparent !important; border-radius:10px !important;
+  padding:6px 14px !important; min-height:32px !important; color:#5C636A !important;
+  box-shadow:none !important; transition:background .15s, color .15s;}
+.st-key-mt_unit_box div[data-testid="stButtonGroup"] button p,
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] button p,
+.st-key-mt_media_box div[data-testid="stButtonGroup"] button p{font-size:13px !important; font-weight:600 !important;}
+.st-key-mt_unit_box div[data-testid="stButtonGroup"] button:hover,
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] button:hover,
+.st-key-mt_media_box div[data-testid="stButtonGroup"] button:hover{background:rgba(255,255,255,.7) !important; color:#212529 !important;}
+/* 고른 칸: 흰 알약 + 그림자 (단위·매체) */
+.st-key-mt_unit_box div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"],
+.st-key-mt_media_box div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"]{
+  background:#FFFFFF !important; color:#111827 !important;
+  box-shadow:0 1px 3px rgba(16,24,40,.14), 0 1px 2px rgba(16,24,40,.06) !important;}
+.st-key-mt_media_box div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"] p{color:#0B7A5C !important;}
+/* 구분: 고르면 색 알약 */
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"]{
+  color:#FFFFFF !important; box-shadow:0 2px 6px rgba(16,24,40,.18) !important; background:#212529 !important;}
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"] p{color:#FFFFFF !important;}
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] button:nth-of-type(2)[data-testid="stBaseButton-segmented_controlActive"]{background:#12B886 !important;}
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] button:nth-of-type(3)[data-testid="stBaseButton-segmented_controlActive"]{background:#4C6EF5 !important;}
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] button:nth-of-type(4)[data-testid="stBaseButton-segmented_controlActive"]{background:#7950F2 !important;}
+</style>""", unsafe_allow_html=True)
+
+
 def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budget=None):
     """기간별 추이 — 매체별 매출(PC/MO 쌓은 막대) + GA ROAS(곡선). 연간·월별·주별·일별·직접 선택."""
     st.markdown("## 📈 매출·ROAS 추이")
@@ -15825,8 +15879,16 @@ def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budg
     _f = [d for d in (_first(ad_spend), _first(ga_daily)) if d]
     first_ok = max(_f) if _f else last.replace(day=1)
 
-    unit = st.radio("단위", ["연간", "월별", "주별", "일별", "직접 선택"], index=1, horizontal=True,
-                    key="mt_unit", label_visibility="collapsed")
+    _mt_controls_css()
+    with st.container(key="mt_unit_box"):
+        _u_opts = ["연간", "월별", "주별", "일별", "직접 선택"]
+        if hasattr(st, "segmented_control"):
+            unit = st.segmented_control("단위", _u_opts, default="월별", key="mt_unit_seg",
+                                        label_visibility="collapsed")
+            unit = unit if unit in _u_opts else st.session_state.get("_mt_unit_last", "월별")
+        else:
+            unit = st.radio("단위", _u_opts, index=1, horizontal=True, key="mt_unit", label_visibility="collapsed")
+        st.session_state["_mt_unit_last"] = unit
     c2, c3 = st.columns([0.6, 0.4])
     if unit == "연간":
         a, b = date(first_ok.year, 1, 1), last
@@ -15887,7 +15949,8 @@ def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budg
     # 구분(자사몰·외부몰·제로라운지) — 채널 성과 상단 구분 버튼과 같은 묶음. 외부몰을 고르면
     # 쇼핑검색 외부몰·GFA 외부몰처럼 그 구분 매체만 남고, 합계도 그 매체들로 낸다.
     _scopes = [x for x in ("자사몰", "외부몰", ZERO_SCOPE) if (d["구분"] == x).any()]
-    scope = _gc_choice("구분", ["TOTAL"] + _scopes, key="mt_scope") if _scopes else "TOTAL"
+    with st.container(key="mt_scope_box"):
+        scope = _gc_choice("구분", ["TOTAL"] + _scopes, key="mt_scope") if _scopes else "TOTAL"
     if scope != "TOTAL":
         d = d[d["구분"] == scope]
         if d.empty:
@@ -15904,7 +15967,8 @@ def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budg
 
     # ── 매체 버튼 ──
     opts = ["TOTAL"] + order
-    sel = _gc_choice("매체", opts, key="mt_media")
+    with st.container(key="mt_media_box"):
+        sel = _gc_choice("매체", opts, key="mt_media")
     if sel not in opts:
         sel = "TOTAL"
     if sel == "TOTAL":
