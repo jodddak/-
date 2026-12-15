@@ -15847,18 +15847,18 @@ def _mt_controls_css():
 .st-key-mt_scope_box div[data-testid="stButtonGroup"] button:hover,
 .st-key-mt_media_box div[data-testid="stButtonGroup"] button:hover{background:rgba(255,255,255,.7) !important; color:#212529 !important;}
 /* 고른 칸: 흰 알약 + 그림자 (단위·매체) */
-.st-key-mt_unit_box div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"],
-.st-key-mt_media_box div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"]{
+.st-key-mt_unit_box div[data-testid="stButtonGroup"] button[aria-checked="true"],
+.st-key-mt_media_box div[data-testid="stButtonGroup"] button[aria-checked="true"]{
   background:#FFFFFF !important; color:#111827 !important;
   box-shadow:0 1px 3px rgba(16,24,40,.14), 0 1px 2px rgba(16,24,40,.06) !important;}
-.st-key-mt_media_box div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"] p{color:#0B7A5C !important;}
+.st-key-mt_media_box div[data-testid="stButtonGroup"] button[aria-checked="true"] p{color:#0B7A5C !important;}
 /* 구분: 고르면 색 알약 */
-.st-key-mt_scope_box div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"]{
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] button[aria-checked="true"]{
   color:#FFFFFF !important; box-shadow:0 2px 6px rgba(16,24,40,.18) !important; background:#212529 !important;}
-.st-key-mt_scope_box div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"] p{color:#FFFFFF !important;}
-.st-key-mt_scope_box div[data-testid="stButtonGroup"] button:nth-of-type(2)[data-testid="stBaseButton-segmented_controlActive"]{background:#12B886 !important;}
-.st-key-mt_scope_box div[data-testid="stButtonGroup"] button:nth-of-type(3)[data-testid="stBaseButton-segmented_controlActive"]{background:#4C6EF5 !important;}
-.st-key-mt_scope_box div[data-testid="stButtonGroup"] button:nth-of-type(4)[data-testid="stBaseButton-segmented_controlActive"]{background:#7950F2 !important;}
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] button[aria-checked="true"] p{color:#FFFFFF !important;}
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] button:nth-of-type(2)[aria-checked="true"]{background:#12B886 !important;}
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] button:nth-of-type(3)[aria-checked="true"]{background:#4C6EF5 !important;}
+.st-key-mt_scope_box div[data-testid="stButtonGroup"] button:nth-of-type(4)[aria-checked="true"]{background:#7950F2 !important;}
 </style>""", unsafe_allow_html=True)
 
 
