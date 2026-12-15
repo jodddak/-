@@ -721,6 +721,15 @@ def inject_theme():
             box-shadow: 0 1px 3px rgba(16,24,40,.14), 0 1px 2px rgba(16,24,40,.06) !important;
         }}
         div[data-testid="stButtonGroup"] button[aria-checked="true"] p {{ color: #0B7A5C !important; }}
+        /* 꺼진(OFF) 캠페인·품목 버튼 — 붉은 톤으로 구분(2026-12-15). data-off는 _gc_paint_off가 붙인다 */
+        div[data-testid="stButtonGroup"] button[data-off="1"] {{
+            background: #FFF0F0 !important; border: 1px dashed #F08C8C !important; }}
+        div[data-testid="stButtonGroup"] button[data-off="1"] p {{ color: #C92A2A !important; }}
+        div[data-testid="stButtonGroup"] button[data-off="1"]:hover {{ background: #FFE3E3 !important; }}
+        div[data-testid="stButtonGroup"] button[data-off="1"][aria-checked="true"] {{
+            background: #E03131 !important; border: 1px solid #E03131 !important;
+            box-shadow: 0 1px 3px rgba(224,49,49,.35) !important; }}
+        div[data-testid="stButtonGroup"] button[data-off="1"][aria-checked="true"] p {{ color: #FFFFFF !important; }}
 
         [data-testid="stPopover"] > div > button {{
             background-color: {THEME_COLORS["canvas"]} !important;
@@ -19730,15 +19739,15 @@ def _busy_pill():
 
 
 def _gc_paint_off():
-    """' - OFF'가 붙은 선택 버튼을 회색·점선으로 칠한다(버튼이 Streamlit 부품이라 글자로 골라 칠함).
+    """' - OFF'가 붙은 선택 버튼에 data-off 표시를 붙여 붉은 톤으로 칠한다(색은 전역 CSS)(버튼이 Streamlit 부품이라 글자로 골라 칠함).
     화면이 바뀌어도 다시 칠하도록 감시를 붙인다."""
     st.components.v1.html("""<script>
 (function(){var d=window.parent.document;
  function paint(){d.querySelectorAll('[data-testid="stButtonGroup"] button').forEach(function(b){
   var off=b.innerText.indexOf(' - OFF')>=0;
-  if(off){b.style.setProperty('color','#A8A39A','important');
-          b.style.setProperty('border','1px dashed #C9C5BC','important');b.style.setProperty('opacity','0.85','important');
-          b.setAttribute('data-off','1');}
+  if(off){if(b.getAttribute('data-off')!=='1'){
+            ['background','color','border','opacity'].forEach(function(k){b.style.removeProperty(k);});
+            b.setAttribute('data-off','1');}}
   else if(b.getAttribute('data-off')){['background','color','border','opacity'].forEach(function(k){b.style.removeProperty(k);});
           b.removeAttribute('data-off');}
  });}
