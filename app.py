@@ -15658,7 +15658,8 @@ def _mt_total(d: pd.DataFrame, all_basis: bool = False) -> pd.DataFrame:
 def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: int = 420, compact: bool = False):
     """막대 = 매출(원, PC/MO 쌓음) · 선 = ROAS. label_of: 묶음 시작일 → x축 글자, partial: 진행 중인 묶음.
     디자인(2026-12-14 요청): 흰 바탕·옅은 가로선, 초록 계열 막대(둥근 모서리), 파란 선 + 흰 점,
-    막대 위에 매출(초록)·ROAS(파랑) 숫자, 최고 ROAS 말풍선, 범례는 아래 가운데."""
+    막대 위엔 매출(초록), ROAS 숫자는 선의 점 위(최고값 굵게), 범례는 아래 가운데.
+    2026-12-15 간소화: 말풍선·오른쪽 % 축·긴 마우스 설명을 뺐다."""
     import plotly.graph_objects as go
     FONT = "Pretendard Variable, Pretendard, -apple-system, 'Noto Sans KR', sans-serif"
     INK, SUB, GRID = "#212529", "#868E96", "#F1F3F5"
@@ -15672,23 +15673,33 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
     n = len(x)
     fig = go.Figure()
     cd = list(zip(t["광고비"], t["매출"], t["ROAS"].fillna(0), t["구매"]))
-    hov = ("<b>%{x}</b><br>광고비 %{customdata[0]:,.0f}원<br>매출 %{customdata[1]:,.0f}원"
-           "<br>ROAS %{customdata[2]:,.0f}%<br>구매 %{customdata[3]:,.0f}건<extra>%{fullData.name} %{y:,.0f}원</extra>")
+    # 마우스 설명은 짧게(2026-12-15): 막대는 자기 매출만, 선 한 줄에 ROAS·합계 매출·광고비·구매를 모은다.
     for k in ("PC", "MO", "기기 미구분"):
         if k == "기기 미구분" and float(t[k].sum()) <= 0:
             continue
-        fig.add_bar(x=x, y=t[k], name=f"매출 {k}" if k != "기기 미구분" else "매출 (기기 미구분)",
+        _nm = f"매출 {k}" if k != "기기 미구분" else "매출 (기기 미구분)"
+        fig.add_bar(x=x, y=t[k], name=_nm,
                     marker=dict(color=MT_COLORS[k], opacity=op, line=dict(width=0)),
-                    customdata=cd, hovertemplate=hov)
-    fig.add_scatter(x=x, y=t["ROAS"], name="ROAS", yaxis="y2", mode="lines+markers",
+                    hovertemplate=_nm + " %{y:,.0f}원<extra></extra>")
+    _roas = [v for v in t["ROAS"] if v is not None and v == v]
+    _best = max(_roas) if _roas else None
+    # ROAS 숫자는 선의 점 위에 붙인다(막대 위가 아니라). 최고 ROAS는 굵게. 칸이 많으면(16칸 초과) 생략.
+    _show_pt = (not compact) and n <= 16
+    _pt_txt = [("" if (v is None or v != v) else
+                (f"<b>{v:,.0f}%</b>" if v == _best else f"{v:,.0f}%")) for v in t["ROAS"]]
+    fig.add_scatter(x=x, y=t["ROAS"], name="ROAS", yaxis="y2",
+                    mode="lines+markers+text" if _show_pt else "lines+markers",
+                    text=_pt_txt if _show_pt else None, textposition="top center",
+                    textfont=dict(size=12 if n <= 8 else 11, color=BLUE, family=FONT),
                     line=dict(color=BLUE, width=2.5 if not compact else 2),
                     marker=dict(size=(9 if n <= 16 else 6) if not compact else 6, color="white",
                                 line=dict(color=BLUE, width=2.5 if not compact else 2)),
-                    customdata=cd, hovertemplate=hov, connectgaps=True)
-    _roas = [v for v in t["ROAS"] if v is not None and v == v]
+                    customdata=cd, connectgaps=True,
+                    hovertemplate=("ROAS %{customdata[2]:,.0f}%<br>매출 %{customdata[1]:,.0f}원 · "
+                                   "광고비 %{customdata[0]:,.0f}원 · 구매 %{customdata[3]:,.0f}건<extra></extra>"))
     _rmax = max(_roas + [OPS_KPI_ROAS_LOW]) * (1.45 if not compact else 1.3)
     _bar_top = [float(a) for a in (t["PC"] + t["MO"] + t["기기 미구분"])]
-    _ymax = (max(_bar_top) if _bar_top else 0) * (1.8 if not compact else 1.15) or 1
+    _ymax = (max(_bar_top) if _bar_top else 0) * (2.1 if not compact else 1.15) or 1
     # ROAS 눈금 간격 — 눈금이 5~6개가 되게 '깔끔한 수'로 고른다. 예전엔 최대 500% 간격으로 고정해,
     # 일별에서 광고비가 몇십 원인 날 ROAS가 수백만 %가 되면 눈금이 수만 개 그려져 브라우저가 멈췄다.
     import math as _math
@@ -15705,24 +15716,14 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
     fig.add_annotation(xref="paper", x=1, yref="y2", y=OPS_KPI_ROAS_LOW, text=f"기준 {OPS_KPI_ROAS_LOW:.0f}%",
                        showarrow=False, xanchor="right", yanchor="bottom",
                        font=dict(size=10, color=RED, family=FONT))
-    # 막대 위 숫자 — 매출(초록 굵게) / ROAS(파랑). 기간이 많으면 겹치니 생략(마우스를 올리면 나온다)
+    # 막대 위 숫자는 매출 하나만(초록). 기간이 많으면 겹치니 생략(마우스를 올리면 나온다)
     if not compact and n <= 12:
-        for xi, top, rev, roas in zip(x, _bar_top, t["매출"], t["ROAS"]):
+        for xi, top, rev in zip(x, _bar_top, t["매출"]):
             if top <= 0:
                 continue
             fig.add_annotation(x=xi, y=top, yref="y", yanchor="bottom", yshift=4, showarrow=False,
-                               text=(f"<b style='color:{GREEN}'>{rev:,.0f}</b>"
-                                     + (f"<br><span style='color:{BLUE}'>ROAS {roas:,.0f}%</span>"
-                                        if roas is not None and roas == roas else "")),
+                               text=f"<b style='color:{GREEN}'>{rev:,.0f}</b>",
                                font=dict(size=12 if n <= 8 else 11, family=FONT), align="center")
-    # 최고 ROAS 말풍선 — 그 막대의 숫자 위에 얹는다(선·숫자와 안 겹치게)
-    if not compact and len(_roas) >= 3:
-        _bi = max((i for i, v in enumerate(t["ROAS"]) if v is not None and v == v), key=lambda i: t["ROAS"].iloc[i])
-        fig.add_annotation(x=x[_bi], y=t["ROAS"].iloc[_bi], yref="y2", yanchor="bottom",
-                           yshift=12, showarrow=False,
-                           text=f"\u00a0\u00a0\u00a0최고 ROAS {t['ROAS'].iloc[_bi]:,.0f}%\u00a0\u00a0\u00a0",
-                           font=dict(size=13, color="white", family=FONT),
-                           bgcolor=BLUE, bordercolor=BLUE, borderpad=7, borderwidth=1)
     fig.update_layout(
         title=dict(text=(f"<b>{title}</b>" + ("" if compact else
                          f"<br><span style='font-size:12px;color:{SUB}'>막대 = 매출(원, PC·MO) · 선 = ROAS</span>")),
@@ -15733,7 +15734,7 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
         font=dict(family=FONT, color=SUB),
         # 여백은 **고정**한다. automargin을 켜 두면 일별처럼 x축 글자가 많을 때 글자 기울기·여백을 서로
         # 다시 계산하며 끝없이 다시 그려 브라우저가 멈췄다(2026-12-15).
-        margin=dict(l=(118 if not compact else 92), r=(64 if not compact else 52),
+        margin=dict(l=(118 if not compact else 92), r=(40 if not compact else 52),
                     t=(86 if not compact else 40), b=(118 if not compact else 52)),
         plot_bgcolor="white", paper_bgcolor="white",
         legend=dict(orientation="h", yanchor="top", y=(-0.2 if n <= 12 else -0.26), xanchor="center", x=0.5,
@@ -15748,7 +15749,8 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
                    ticksuffix="원", range=[0, _ymax], automargin=False,
                    tickfont=dict(size=11 if not compact else 10, color=SUB)),
         yaxis2=dict(title=None, overlaying="y", side="right", showgrid=False, zeroline=False, automargin=False,
-                    range=_r_rng, tickvals=_r_ticks, ticktext=[f"{v:,}%" for v in _r_ticks], tickfont=dict(size=11 if not compact else 10, color=BLUE)),
+                    range=_r_rng, tickvals=_r_ticks, ticktext=[f"{v:,}%" for v in _r_ticks],
+                    showticklabels=compact, tickfont=dict(size=10, color=BLUE)),
         bargap=(0.55 if n <= 8 else 0.4) if n <= 16 else 0.25)
     return fig
 
