@@ -15664,7 +15664,8 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
     INK, SUB, GRID = "#212529", "#868E96", "#F1F3F5"
     GREEN, BLUE, RED = "#0CA678", MT_COLORS["ROAS"], "#FA5252"
     t = t.sort_values("month").copy()
-    t["ROAS"] = [(r / c * 100) if c > 0 else None for r, c in zip(t["매출"], t["광고비"])]
+    # 광고비가 1,000원도 안 되는 기간(일별에서 몇십 원만 쓴 날 등)은 ROAS가 수백만 %로 튀어 선이 무너진다 → 비운다
+    t["ROAS"] = [(r / c * 100) if c >= 1000 else None for r, c in zip(t["매출"], t["광고비"])]
     x = [label_of.get(m, str(m)) + ("<br><span style='color:#ADB5BD'>진행 중</span>"
                                     if m in partial and not compact else "") for m in t["month"]]
     op = [0.5 if m in partial else 1.0 for m in t["month"]]
@@ -15688,11 +15689,16 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
     _rmax = max(_roas + [OPS_KPI_ROAS_LOW]) * (1.45 if not compact else 1.3)
     _bar_top = [float(a) for a in (t["PC"] + t["MO"] + t["기기 미구분"])]
     _ymax = (max(_bar_top) if _bar_top else 0) * (1.8 if not compact else 1.15) or 1
-    _rstep = 50 if _rmax <= 400 else (100 if _rmax <= 1000 else (200 if _rmax <= 2000 else 500))
+    # ROAS 눈금 간격 — 눈금이 5~6개가 되게 '깔끔한 수'로 고른다. 예전엔 최대 500% 간격으로 고정해,
+    # 일별에서 광고비가 몇십 원인 날 ROAS가 수백만 %가 되면 눈금이 수만 개 그려져 브라우저가 멈췄다.
+    import math as _math
+    _raw = max(_rmax, 1) / 5
+    _mag = 10 ** _math.floor(_math.log10(_raw))
+    _rstep = int(next(m * _mag for m in (1, 2, 2.5, 5, 10) if m * _mag >= _raw)) or 1
     # 큰 화면은 ROAS 선을 위쪽 띠(0%가 높이의 절반쯤)에 그려 막대·숫자와 덜 겹치게 한다
     _rtop = max(_roas + [OPS_KPI_ROAS_LOW])
     _r_rng = ([-_rtop * 1.0, _rtop * 1.4] if not compact else [0, _rmax])
-    _r_ticks = [v for v in range(0, int(_r_rng[1]) + 1, _rstep)]
+    _r_ticks = [v for v in range(0, int(_r_rng[1]) + 1, _rstep)][:12]
     # 기준선(사내 ROAS 기준)
     fig.add_shape(type="line", xref="paper", x0=0, x1=1, yref="y2", y0=OPS_KPI_ROAS_LOW, y1=OPS_KPI_ROAS_LOW,
                   line=dict(color=RED, width=1, dash="dot"), layer="below")
