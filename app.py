@@ -14285,11 +14285,11 @@ EXT_BUDGET_MONTHLY = {
                            0, 0, 7_000_000, 0, 0, 0],
         "네이버 쇼핑검색광고": [2_163_590, 2_191_332, 3_494_133.5, 3_262_360.2, 3_257_952.5,
                           3_275_607.5, 2_282_035.8, 2_163_092.8, 3_192_412.3, 4_400_000,
-                          8_800_000, 3_300_000],    # 11월 8,800,000 (261123 예산 소진 현황 엑셀)
+                          8_800_000, 4_400_000],    # 11월 8,800,000 (261123 예산 소진 현황 엑셀) · 12월 4,400,000(12/15 시트)
         "GFA_외부몰": [0, 0, 852_684.8, 2_360_517.5, 2_289_694, 0, 0, 0, 1_045_523.6,
-                      3_300_000, 8_800_000, 2_224_264.4],   # 11월 8,800,000 (261123 예산 소진 현황 엑셀)
+                      3_300_000, 8_800_000, 4_400_000],   # 11월 8,800,000 · 12월 4,400,000(12/15 시트)
         "메타_외부몰": [2_436_213, 2_159_225.2, 0, 0, 0, 0, 0, 0, 930_310.3, 3_431_753.8,
-                     0, 2_200_000],          # 11월 0원 — 운영 안 함(2026-11-09 담당자)
+                     0, 0],          # 11월 0원 — 운영 안 함(2026-11-09 담당자) · 12월 0원(12/15 시트: 직입점 메타 예산 없음)
     },
 }
 _EXT_KEY = "__ext__:"
@@ -14332,6 +14332,71 @@ def _media_budget(r, budget_map: dict) -> float:
         want = _budget_key(bl)
         amt = next((v for k, v in budget_map.items() if _budget_key(k) == want), 0)
     return float(amt or 0) * float(r.get("budget_share") or 0)
+
+
+# 담당자가 준 월 예산(시트)으로 예산 표(channel_budget)를 맞춘다 — VAT 포함, 매체 세부내역 줄 이름 기준.
+# 예산 파일을 다시 올리지 않아도 반영되도록, 표 값이 다르면 그 달 줄만 고쳐 저장한다(한 번).
+BUDGET_PLAN_UPDATES = {
+    # 2026-12 — '12월 예산 소진 현황' 시트(2026-12-15 담당자). 합계 52,690,000
+    ("자사몰", 2026, 12): {
+        "네이버 검색광고": 880_000, "네이버 브랜드검색광고": 0, "네이버 GFA": 13_200_000,
+        "카카오톡 플친": 6_600_000, "메타": 15_410_000, "구글": 0, "크리테오": 5_500_000,
+        "신규 매체": 5_500_000,          # 애드부스트
+        "카카오모먼트": 5_500_000, "법인카드정산": 100_000,
+    },
+}
+
+
+@st.cache_resource
+def _budget_plan_box() -> dict:
+    return {}
+
+
+def _apply_budget_plan(budget: pd.DataFrame) -> bool:
+    """BUDGET_PLAN_UPDATES와 예산 표가 다르면 그 달 줄을 저장한다. 바꿨으면 True."""
+    done = _budget_plan_box()
+    changed = False
+    for (scope, yy, mm), plan in BUDGET_PLAN_UPDATES.items():
+        sig = (scope, yy, mm, tuple(sorted(plan.items())))
+        if done.get(sig):
+            continue
+        b = budget.copy() if budget is not None and not budget.empty else pd.DataFrame(
+            columns=["scope", "channel", "year", "month", "budget_cost"])
+        for c in ("year", "month", "budget_cost"):
+            b[c] = pd.to_numeric(b.get(c), errors="coerce")
+        yr = b[(b["scope"] == scope) & (b["year"] == yy)]
+        cur = yr[yr["month"] == mm]
+        cur_map = {str(r["channel"]): float(r["budget_cost"] or 0) for _, r in cur.iterrows()}
+        names = list(dict.fromkeys([str(x) for x in yr["channel"]]))
+
+        def _is_line(n):
+            return not (n.startswith("__") or n == "TOTAL")
+        rows, merged = [], {k: v for k, v in cur_map.items() if _is_line(k)}
+        for ch, v in plan.items():
+            hits = [n for n in names if _is_line(n) and _budget_key(n) == _budget_key(ch)] or [ch]
+            for n in hits:                       # '법인카드정산'·'법인카드정산 (기타)' 둘 다 있으면 둘 다
+                if abs(float(cur_map.get(n, 0.0)) - float(v)) > 0.5 and (n in cur_map or v):
+                    rows.append({"scope": scope, "channel": n, "year": yy, "month": mm, "budget_cost": float(v)})
+                merged[n] = float(v)
+        if rows:
+            # 합계(TOTAL) — 쌍둥이 줄(괄호 설명만 다른 같은 줄)은 한 번만 센다
+            seen, tot = set(), 0.0
+            for n, v in merged.items():
+                k = _budget_key(n)
+                if k in seen:
+                    continue
+                seen.add(k)
+                tot += v
+            rows.append({"scope": scope, "channel": "TOTAL", "year": yy, "month": mm, "budget_cost": tot})
+            try:
+                if save_table("channel_budget", pd.DataFrame(rows), "scope,channel,year,month", "budget_plan"):
+                    changed = True
+                    done[sig] = True
+            except Exception as e:
+                st.caption(f"⚠️ {yy}년 {mm}월 예산 반영 실패 — {str(e)[:150]}")
+        else:
+            done[sig] = True
+    return changed
 
 
 def _cp_month_budget(channel_mix: pd.DataFrame, ref: date,
@@ -27943,6 +28008,13 @@ def main():
         if _ga_note and "실패" in _ga_note:
             st.caption("⚠️ " + _ga_note)
     _perf("자동 동기화 확인")
+    if page in ("채널 성과", "예산 관리", "예산 현황", "채널 퍼널 리포트", "매출·ROAS 추이"):
+        try:
+            if _apply_budget_plan(T("channel_budget")):
+                _load_table_raw.clear()
+                st.rerun()
+        except Exception:
+            pass
 
     # 종합·매체별·운영 코멘트도 다른 화면처럼 GA4 API 데이터를 쓴다(없을 때만 옛 엑셀 업로드분).
     # 예전엔 이 세 화면만 엑셀 표(ga_channel_inflow)를 읽어서, 엑셀을 안 올린 최근 기간은
