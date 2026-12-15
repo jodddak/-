@@ -701,15 +701,26 @@ def inject_theme():
         /* 타겟팅·품목·세부 타겟팅 버튼(segmented control) — 붙어 있는 버튼끼리 테두리를
            나눠 쓰는 구조라, 화면 배율에 따라 선택된 칸 옆 경계선이 비어 보였다.
            버튼마다 자기 테두리를 갖고 살짝 띄워서 칸이 항상 또렷하게 보이게 한다. */
-        div[data-testid="stButtonGroup"] > div {{ gap: 6px !important; flex-wrap: wrap !important; }}
-        div[data-testid="stButtonGroup"] button {{
-            border: 1px solid #D6D3CB !important;
-            border-radius: 8px !important; margin: 0 !important;
+        /* 선택 버튼(segmented control) — 2026-12-15 요청: 회색 둥근 바탕에 묶고, 고른 칸만 흰 알약 +
+           그림자(참고 UI). 매출·ROAS 추이에서 먼저 바꾼 뒤 채널 성과·소재별 성과 등 전체에 맞췄다. */
+        div[data-testid="stButtonGroup"] > div[role="radiogroup"], div[data-testid="stButtonGroup"] > div:not(label) {{
+            background: #EEF0F3 !important; border-radius: 16px !important; padding: 5px !important;
+            gap: 2px !important; width: fit-content !important; max-width: 100% !important;
+            flex-wrap: wrap !important;
         }}
+        div[data-testid="stButtonGroup"] button {{
+            border: none !important; background: transparent !important; border-radius: 12px !important;
+            margin: 0 !important; padding: 8px 18px !important; min-height: 40px !important;
+            color: #5C636A !important; box-shadow: none !important; transition: background .15s, color .15s;
+        }}
+        div[data-testid="stButtonGroup"] button p {{ font-size: 14.5px !important; font-weight: 600 !important; }}
+        div[data-testid="stButtonGroup"] button:hover {{ background: rgba(255,255,255,.7) !important; color: #212529 !important; }}
         div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"],
         div[data-testid="stButtonGroup"] button[aria-checked="true"] {{
-            border-color: #F0596A !important;
+            background: #FFFFFF !important; color: #111827 !important;
+            box-shadow: 0 1px 3px rgba(16,24,40,.14), 0 1px 2px rgba(16,24,40,.06) !important;
         }}
+        div[data-testid="stButtonGroup"] button[aria-checked="true"] p {{ color: #0B7A5C !important; }}
 
         [data-testid="stPopover"] > div > button {{
             background-color: {THEME_COLORS["canvas"]} !important;
@@ -15832,17 +15843,17 @@ def _mt_controls_css():
 .st-key-mt_unit_box div[data-testid="stButtonGroup"] > div,
 .st-key-mt_scope_box div[data-testid="stButtonGroup"] > div,
 .st-key-mt_media_box div[data-testid="stButtonGroup"] > div{
-  background:#EEF0F3 !important; border-radius:14px !important; padding:4px !important;
+  background:#EEF0F3 !important; border-radius:16px !important; padding:5px !important;
   gap:2px !important; width:fit-content !important; max-width:100% !important; flex-wrap:wrap !important;}
 .st-key-mt_unit_box div[data-testid="stButtonGroup"] button,
 .st-key-mt_scope_box div[data-testid="stButtonGroup"] button,
 .st-key-mt_media_box div[data-testid="stButtonGroup"] button{
-  border:none !important; background:transparent !important; border-radius:10px !important;
-  padding:6px 14px !important; min-height:32px !important; color:#5C636A !important;
+  border:none !important; background:transparent !important; border-radius:12px !important;
+  padding:8px 18px !important; min-height:40px !important; color:#5C636A !important;
   box-shadow:none !important; transition:background .15s, color .15s;}
 .st-key-mt_unit_box div[data-testid="stButtonGroup"] button p,
 .st-key-mt_scope_box div[data-testid="stButtonGroup"] button p,
-.st-key-mt_media_box div[data-testid="stButtonGroup"] button p{font-size:13px !important; font-weight:600 !important;}
+.st-key-mt_media_box div[data-testid="stButtonGroup"] button p{font-size:14.5px !important; font-weight:600 !important;}
 .st-key-mt_unit_box div[data-testid="stButtonGroup"] button:hover,
 .st-key-mt_scope_box div[data-testid="stButtonGroup"] button:hover,
 .st-key-mt_media_box div[data-testid="stButtonGroup"] button:hover{background:rgba(255,255,255,.7) !important; color:#212529 !important;}
@@ -19600,8 +19611,11 @@ def _gc_paint_off():
 (function(){var d=window.parent.document;
  function paint(){d.querySelectorAll('[data-testid="stButtonGroup"] button').forEach(function(b){
   var off=b.innerText.indexOf(' - OFF')>=0;
-  if(off){b.style.background='#ECEBE7';b.style.color='#9A968C';b.style.borderStyle='dashed';}
-  else if(b.style.borderStyle==='dashed'){b.style.background='';b.style.color='';b.style.borderStyle='';}
+  if(off){b.style.setProperty('color','#A8A39A','important');
+          b.style.setProperty('border','1px dashed #C9C5BC','important');b.style.setProperty('opacity','0.85','important');
+          b.setAttribute('data-off','1');}
+  else if(b.getAttribute('data-off')){['background','color','border','opacity'].forEach(function(k){b.style.removeProperty(k);});
+          b.removeAttribute('data-off');}
  });}
  paint(); new MutationObserver(function(){paint();}).observe(d.body,{childList:true,subtree:true,characterData:true});
 })();</script>""", height=0)
