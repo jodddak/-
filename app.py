@@ -10601,6 +10601,50 @@ def fetch_naver_shopping_purchase(start: date, end: date) -> dict:
     return out
 
 
+def _naver_campaign_device(name: str) -> str:
+    """캠페인 이름 끝의 기기 표시 — '- PC' → PC, '- MO'·'- M'·'모바일' 등 나머지 → MO."""
+    nm = str(name or "").upper().replace(" ", "")
+    return "PC" if nm.endswith("PC") else "MO"
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_naver_powerlink_device(start: date, end: date) -> dict:
+    """네이버 검색광고(파워링크 등 '네이버 검색광고'로 모으는 캠페인)를 캠페인 이름의 PC / MO로 나눈
+    기간 합계 {"PC": {imp, clk, cost}, "MO": {...}} — 채널 성과 'PC/MO 보기'용(2026-12-15).
+    '000. STCO 파워링크 - MO' · '001. STCO 파워링크 - PC'. 기기 breakdown(pcMblTp)은 최근 7일만
+    되므로 캠페인으로 나눈다. cost = salesAmt(VAT 포함)."""
+    cfg = _secrets_section("naver_searchad")
+    if not cfg or any(not cfg.get(k) for k in ("api_key", "secret_key", "customer_id")):
+        return {}
+    import requests, json as _json
+    path = "/ncc/campaigns"
+    r = requests.get(NAVER_API_BASE + path, headers=_naver_headers("GET", path, cfg), timeout=60)
+    if r.status_code >= 400:
+        return {}
+    dev_by_id = {}
+    for c in r.json() or []:
+        tp = str(c.get("campaignTp", "")).upper()
+        if NAVER_CAMPAIGN_TYPE_CHANNEL.get(tp) != "네이버 검색광고" or not c.get("nccCampaignId"):
+            continue
+        dev_by_id[c["nccCampaignId"]] = _naver_campaign_device(c.get("name"))
+    out = {}
+    for cid, dev in dev_by_id.items():
+        path = "/stats"
+        r = requests.get(NAVER_API_BASE + path, headers=_naver_headers("GET", path, cfg), params={
+            "id": cid,
+            "fields": _json.dumps(["impCnt", "clkCnt", "salesAmt"]),
+            "timeRange": _json.dumps({"since": str(start), "until": str(end)}),
+        }, timeout=60)
+        if r.status_code >= 400:
+            continue
+        for it in (r.json() or {}).get("data", []):
+            o = out.setdefault(dev, {"imp": 0.0, "clk": 0.0, "cost": 0.0})
+            o["imp"] += float(it.get("impCnt") or 0)
+            o["clk"] += float(it.get("clkCnt") or 0)
+            o["cost"] += float(it.get("salesAmt") or 0)
+    return out
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_naver_shopping_device(start: date, end: date) -> dict:
     """네이버 쇼핑검색광고를 **PC / MO** 캠페인('000. STCO 쇼핑검색 - MO' · '001. STCO 쇼핑검색 - PC')으로
@@ -10638,6 +10682,13 @@ def fetch_naver_shopping_device(start: date, end: date) -> dict:
             o["conv"] += float(it.get("purchaseCcnt") or 0)
             o["rev"] += float(it.get("purchaseConvAmt") or 0)
     return out
+
+
+def _cp_powerlink_device_split(master: pd.DataFrame, parent: dict, start: date, end: date) -> list:
+    """채널 성과 '네이버 검색광고' 줄을 PC / MO로 — 노출·클릭·광고비는 파워링크 PC/MO 캠페인 비중,
+    GA 구매·매출·회원가입은 GA4 기기(desktop=PC, mobile·tablet=MO) 비중(카카오모먼트와 같은 방식)."""
+    return _cp_kakao_device_split(master, parent, start, end,
+                                  dev=fetch_naver_powerlink_device(start, end) or {})
 
 
 def _cp_shopping_device_split(parent: dict, start: date, end: date) -> list:
@@ -10880,10 +10931,13 @@ def fetch_ga4_device_by_source(start: date, end: date) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _cp_kakao_device_split(master: pd.DataFrame, parent: dict, start: date, end: date) -> list:
+def _cp_kakao_device_split(master: pd.DataFrame, parent: dict, start: date, end: date,
+                           dev: dict = None) -> list:
     """채널 성과 '카카오모먼트' 줄을 PC / MO로 — 광고비 쪽은 카카오 API 디바이스 비중,
-    GA 구매·매출·회원가입은 GA4 기기(desktop=PC, mobile·tablet=MO) 비중으로 합계 줄을 나눈다."""
-    dev = fetch_kakao_moment_device(start, end) or {}
+    GA 구매·매출·회원가입은 GA4 기기(desktop=PC, mobile·tablet=MO) 비중으로 합계 줄을 나눈다.
+    dev를 넘기면 그 기기별 광고비 비중을 쓴다(네이버 검색광고 — 파워링크 PC/MO 캠페인)."""
+    if dev is None:
+        dev = fetch_kakao_moment_device(start, end) or {}
     ga = {"PC": [0.0, 0.0, 0.0], "MO": [0.0, 0.0, 0.0]}
     ga_ok = False
     try:
@@ -16106,7 +16160,7 @@ def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budg
     except Exception as e:
         st.caption(f"엑셀 만들기 실패 — {str(e)[:120]}")
     st.caption("PC/MO 나누는 방법 — GFA 자사몰: 캠페인 _PC/_MO(utm_campaign) · GFA 외부몰: 업로드 리포트 PC/MO 비중 · "
-               "쇼핑검색: 검색광고 API PC/MO 캠페인 · 카카오모먼트·그 밖의 GA 매체: GA4 기기(데스크톱=PC, 모바일·태블릿=MO) 비중.")
+               "쇼핑검색·검색광고: 검색광고 API PC/MO 캠페인(검색광고 매출은 GA4 기기 비중) · 카카오모먼트·그 밖의 GA 매체: GA4 기기(데스크톱=PC, 모바일·태블릿=MO) 비중.")
 
 
 def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None, budget=None):
@@ -16479,7 +16533,8 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
     # 예전엔 매번 전 매체 하위 줄을 다 계산해 첫 화면이 13.7초 중 8.4초를 여기서 썼다.
     # 누른 매체·종류는 이 기간 동안 기억하고(세션), 계산 결과는 부모 줄 숫자가 같으면 다시 안 돈다.
     # 병렬로 돌리면 메모리가 넘쳐 앱이 죽었다(2026-12-14 오전) → 순차로만 계산한다.
-    _CP_DEV_MEDIA = (GFA_OWN_MEDIA, KAKAO_MOMENT_CHANNEL, "네이버 쇼핑검색광고", GFA_EXT_MEDIA)
+    _CP_DEV_MEDIA = (GFA_OWN_MEDIA, KAKAO_MOMENT_CHANNEL, "네이버 쇼핑검색광고", GFA_EXT_MEDIA,
+                     "네이버 검색광고")
     _CP_SEG_ALL = tuple(list(CP_SEG_MEDIA) + list(CP_SEG_CUSTOM) + [GFA_EXT_MEDIA])
     _present = set(view["매체"].astype(str))
     _eligible = ({(m, "dev") for m in _CP_DEV_MEDIA if m in _present}
@@ -16517,6 +16572,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
     for _m, _fn in ((GFA_OWN_MEDIA, lambda p: _cp_gfa_device_split(mst, p, start, end)),
                     (KAKAO_MOMENT_CHANNEL, lambda p: _cp_kakao_device_split(mst, p, start, min(end, kst_today()))),
                     ("네이버 쇼핑검색광고", lambda p: _cp_shopping_device_split(p, start, min(end, kst_today()))),
+                    ("네이버 검색광고", lambda p: _cp_powerlink_device_split(mst, p, start, min(end, kst_today()))),
                     (GFA_EXT_MEDIA, lambda p: _cp_ext_report_split(p, "dev", start, end))):
         try:
             _r = _cp_sub(_m, "dev", _fn)
