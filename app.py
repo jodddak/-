@@ -15695,8 +15695,8 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
                     marker=dict(size=(9 if n <= 16 else 6) if not compact else 6, color="white",
                                 line=dict(color=BLUE, width=2.5 if not compact else 2)),
                     customdata=cd, connectgaps=True,
-                    hovertemplate=("ROAS %{customdata[2]:,.0f}%<br>매출 %{customdata[1]:,.0f}원 · "
-                                   "광고비 %{customdata[0]:,.0f}원 · 구매 %{customdata[3]:,.0f}건<extra></extra>"))
+                    hovertemplate=("<b>ROAS %{customdata[2]:,.0f}%</b><br>매출 %{customdata[1]:,.0f}원"
+                                   "<br>광고비 %{customdata[0]:,.0f}원<br>구매 %{customdata[3]:,.0f}건<extra></extra>"))
     _rmax = max(_roas + [OPS_KPI_ROAS_LOW]) * (1.45 if not compact else 1.3)
     _bar_top = [float(a) for a in (t["PC"] + t["MO"] + t["기기 미구분"])]
     _ymax = (max(_bar_top) if _bar_top else 0) * (2.1 if not compact else 1.15) or 1
