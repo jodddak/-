@@ -16767,11 +16767,15 @@ tr.cp-selrow td{background:#EAF0FF;font-weight:800;color:#1E3A8A;border-top:2px 
 .cp-selonly{background:#C6F36B;color:#14181F}
 .cp-selonly.on{background:#FFF}
 .cp-selclear{background:#2B313B;color:#FFF}
-.cp-scopebar{display:flex;gap:6px;margin:0 0 10px;flex-wrap:wrap}
-.cp-scopebtn{border:1px solid #D7DBE2;background:#FFF;color:#374151;border-radius:999px;padding:7px 18px;
-  font-weight:700;font-size:13.5px;cursor:pointer;font-family:inherit}
-.cp-scopebtn:hover{border-color:#14181F}
-.cp-scopebtn.on{background:#14181F;color:#FFF;border-color:#14181F}
+/* 구분 버튼 — 대시보드 선택 버튼과 같은 모양(회색 묶음 + 고른 칸 색 알약, 2026-12-15) */
+.cp-scopebar{display:inline-flex;gap:2px;margin:0 0 10px;flex-wrap:wrap;background:#EEF0F3;border-radius:16px;padding:5px}
+.cp-scopebtn{border:none;background:transparent;color:#5C636A;border-radius:12px;padding:8px 18px;min-height:40px;
+  font-weight:600;font-size:14.5px;cursor:pointer;font-family:inherit;transition:background .15s,color .15s}
+.cp-scopebtn:hover{background:rgba(255,255,255,.7);color:#212529}
+.cp-scopebtn.on{background:#212529;color:#FFF;box-shadow:0 2px 6px rgba(16,24,40,.18)}
+.cp-scopebtn.on[data-scope="자사몰"]{background:#12B886}
+.cp-scopebtn.on[data-scope="외부몰"]{background:#4C6EF5}
+.cp-scopebtn.on[data-scope="제로라운지"]{background:#7950F2}
 </style>
 <script>
 (function(){
