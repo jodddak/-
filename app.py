@@ -15708,21 +15708,24 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
     _rstep = int(next(m * _mag for m in (1, 2, 2.5, 5, 10) if m * _mag >= _raw)) or 1
     # 큰 화면은 ROAS 선을 위쪽 띠(0%가 높이의 절반쯤)에 그려 막대·숫자와 덜 겹치게 한다
     _rtop = max(_roas + [OPS_KPI_ROAS_LOW])
-    _r_rng = ([-_rtop * 1.0, _rtop * 1.4] if not compact else [0, _rmax])
+    # 0%가 높이의 55%쯤에 오게 해서, ROAS 선·기준 200% 점선이 늘 막대(높이의 48% 이하)와 매출 숫자 위에 있게 한다
+    # (2026-12-15: 쇼핑검색 11월 매출 숫자가 200% 점선과 겹쳤다)
+    _r_rng = ([-_rtop * 1.6, _rtop * 1.3] if not compact else [0, _rmax])
     _r_ticks = [v for v in range(0, int(_r_rng[1]) + 1, _rstep)][:12]
+    # 기준(200%)은 오른쪽 ROAS 축 눈금에 빨갛게 넣는다 — 그림 안에 글자를 따로 달면 점·숫자와 겹쳤다
+    _kpi = int(OPS_KPI_ROAS_LOW)
+    _r_ticks = sorted(set([v for v in _r_ticks if abs(v - _kpi) >= _rstep * 0.4] + [_kpi]))
+    _r_text = [(f"<span style='color:{RED}'><b>{v:,}%</b></span>" if v == _kpi else f"{v:,}%") for v in _r_ticks]
     # 기준선(사내 ROAS 기준)
     fig.add_shape(type="line", xref="paper", x0=0, x1=1, yref="y2", y0=OPS_KPI_ROAS_LOW, y1=OPS_KPI_ROAS_LOW,
                   line=dict(color=RED, width=1, dash="dot"), layer="below")
-    fig.add_annotation(xref="paper", x=1, yref="y2", y=OPS_KPI_ROAS_LOW, text=f"기준 {OPS_KPI_ROAS_LOW:.0f}%",
-                       showarrow=False, xanchor="right", yanchor="bottom",
-                       font=dict(size=10, color=RED, family=FONT))
     # 막대 위 숫자는 매출 하나만(초록). 기간이 많으면 겹치니 생략(마우스를 올리면 나온다)
     if not compact and n <= 12:
         for xi, top, rev in zip(x, _bar_top, t["매출"]):
             if top <= 0:
                 continue
             fig.add_annotation(x=xi, y=top, yref="y", yanchor="bottom", yshift=4, showarrow=False,
-                               text=f"<b style='color:{GREEN}'>{rev:,.0f}</b>",
+                               text=f"<b style='color:{GREEN}'>{rev:,.0f}원</b>",
                                font=dict(size=12 if n <= 8 else 11, family=FONT), align="center")
     fig.update_layout(
         title=dict(text=(f"<b>{title}</b>" + ("" if compact else
@@ -15734,7 +15737,7 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
         font=dict(family=FONT, color=SUB),
         # 여백은 **고정**한다. automargin을 켜 두면 일별처럼 x축 글자가 많을 때 글자 기울기·여백을 서로
         # 다시 계산하며 끝없이 다시 그려 브라우저가 멈췄다(2026-12-15).
-        margin=dict(l=(118 if not compact else 92), r=(40 if not compact else 52),
+        margin=dict(l=(118 if not compact else 92), r=(70 if not compact else 56),
                     t=(86 if not compact else 40), b=(118 if not compact else 52)),
         plot_bgcolor="white", paper_bgcolor="white",
         legend=dict(orientation="h", yanchor="top", y=(-0.2 if n <= 12 else -0.26), xanchor="center", x=0.5,
@@ -15749,8 +15752,8 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
                    ticksuffix="원", range=[0, _ymax], automargin=False,
                    tickfont=dict(size=11 if not compact else 10, color=SUB)),
         yaxis2=dict(title=None, overlaying="y", side="right", showgrid=False, zeroline=False, automargin=False,
-                    range=_r_rng, tickvals=_r_ticks, ticktext=[f"{v:,}%" for v in _r_ticks],
-                    showticklabels=compact, tickfont=dict(size=10, color=BLUE)),
+                    range=_r_rng, tickvals=_r_ticks, ticktext=_r_text,
+                    tickfont=dict(size=11 if not compact else 10, color=BLUE)),
         bargap=(0.55 if n <= 8 else 0.4) if n <= 16 else 0.25)
     return fig
 
