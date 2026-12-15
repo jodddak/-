@@ -25263,41 +25263,45 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 f'<div class="fv4-card-sub">{_card_sub}</div>'
                 # 걸러 보기 — ON/OFF 한 줄 + 판정(유지·증액·OFF 권장) 한 줄. 판정은 지금 ON인 소재만 센다.
                 + ('<style>'
-                   '.gc-jfbox{margin:16px 0 18px;padding:12px 16px;background:#FAF8F2;'
-                   'border:1px solid #ECE7DA;border-radius:14px;display:flex;flex-direction:column;gap:10px}'
+                   # 2026-12-15: 위쪽 선택 버튼(회색 둥근 바탕 + 고른 칸만 흰 알약)과 같은 모양으로 통일
+                   '.gc-jfbox{margin:16px 0 18px;display:flex;flex-direction:column;gap:12px}'
                    '.gc-jf{display:flex;align-items:center;flex-wrap:wrap;gap:10px}'
-                   '.gc-jf-l{width:92px;flex:none;font-size:13px;font-weight:800;color:#6B6656;letter-spacing:-.2px}'
-                   '.gc-jf-l small{display:block;font-size:11px;font-weight:600;color:#9A9480;margin-top:2px}'
-                   '.gc-jf button{display:inline-flex;align-items:center;gap:8px;height:40px;padding:0 18px;'
-                   'border:1.5px solid #E1DCCD;border-radius:999px;background:#fff;color:#2A2A22;'
-                   'font-size:14.5px;font-weight:800;letter-spacing:-.2px;cursor:pointer;'
-                   'font-family:inherit;transition:all .12s ease;box-shadow:0 1px 2px rgba(20,24,31,.05)}'
-                   '.gc-jf button:hover{border-color:#B9B29E;transform:translateY(-1px);'
-                   'box-shadow:0 3px 8px rgba(20,24,31,.08)}'
-                   '.gc-jf i{width:9px;height:9px;border-radius:50%;flex:none;background:var(--c)}'
-                   '.gc-jf b{min-width:22px;padding:2px 8px;border-radius:999px;background:#F1EEE5;'
-                   'color:#6B6656;font-size:12.5px;font-weight:800;text-align:center}'
-                   '.gc-jf button.on{background:var(--c);border-color:var(--c);color:#fff;'
-                   'box-shadow:0 4px 12px rgba(20,24,31,.16)}'
-                   '.gc-jf button.on i{background:#fff}'
-                   '.gc-jf button.on b{background:rgba(255,255,255,.22);color:#fff}'
-                   '.gc-jf-sep{height:1px;background:#ECE7DA}'
+                   '.gc-jf-l{width:92px;flex:none;font-size:14px;font-weight:600;color:#31333F;letter-spacing:-.2px}'
+                   '.gc-jf-l small{display:block;font-size:11px;font-weight:500;color:#8A9099;margin-top:2px}'
+                   '.gc-jf-grp{display:inline-flex;flex-wrap:wrap;gap:2px;padding:5px;background:#EEF0F3;'
+                   'border-radius:16px;max-width:100%}'
+                   '.gc-jf button{display:inline-flex;align-items:center;gap:7px;min-height:40px;padding:8px 18px;'
+                   'border:none;border-radius:12px;background:transparent;color:#5C636A;'
+                   'font-size:14.5px;font-weight:600;cursor:pointer;font-family:inherit;'
+                   'transition:background .15s,color .15s;box-shadow:none}'
+                   '.gc-jf button:hover{background:rgba(255,255,255,.7);color:#212529}'
+                   '.gc-jf i{width:8px;height:8px;border-radius:50%;flex:none;background:var(--c)}'
+                   '.gc-jf b{font-weight:600;color:inherit;font-size:14.5px}'
+                   '.gc-jf b:before{content:"("}.gc-jf b:after{content:")"}'
+                   '.gc-jf button.on{background:#fff;color:var(--t,#0B7A5C);'
+                   'box-shadow:0 1px 3px rgba(16,24,40,.14),0 1px 2px rgba(16,24,40,.06)}'
+                   '.gc-jf-sep{display:none}'
                    '</style>'
                    '<div class="gc-jfbox">'
-                   '<div class="gc-jf"><span class="gc-jf-l">ON/OFF</span>'
-                   + "".join(f'<button type="button" data-of="{k}" style="--c:{c}">'
+                   '<div class="gc-jf"><span class="gc-jf-l">ON/OFF</span><span class="gc-jf-grp">'
+                   + "".join(f'<button type="button" data-of="{k}" style="--c:{c};--t:{tc}">'
                              + ('' if k == "" else '<i></i>')
                              + f'{t}<b data-ofn="{k}">-</b></button>'
-                             for k, t, c in (("", "TOTAL", "#14181F"), ("on", "ON", "#2C7A3C"),
-                                             ("off", "OFF", "#8A8A7C"), ("unk", "상태 미확인", "#C9A227")))
-                   + '</div><div class="gc-jf-sep"></div>'
+                             for k, t, c, tc in (("", "TOTAL", "#14181F", "#0B7A5C"),
+                                                 ("on", "ON", "#2C7A3C", "#0B7A5C"),
+                                                 ("off", "OFF", "#C92A2A", "#C92A2A"),
+                                                 ("unk", "상태 미확인", "#C9A227", "#9A7A12")))
+                   + '</span></div><div class="gc-jf-sep"></div>'
                    '<div class="gc-jf"><span class="gc-jf-l">판정별 보기<small>지금 ON인 소재</small></span>'
-                   + "".join(f'<button type="button" data-jf="{k}" style="--c:{c}">'
+                   '<span class="gc-jf-grp">'
+                   + "".join(f'<button type="button" data-jf="{k}" style="--c:{c};--t:{tc}">'
                              + ('' if k == "all" else '<i></i>')
                              + f'{t}<b data-jfn="{k}">-</b></button>'
-                             for k, t, c in (("all", "TOTAL", "#14181F"), ("keep", "유지", "#2C5AA0"),
-                                             ("up", "증액", "#2C7A3C"), ("off", "OFF 권장", "#C0273A")))
-                   + '</div></div>' if level == "소재" else '')
+                             for k, t, c, tc in (("all", "TOTAL", "#14181F", "#0B7A5C"),
+                                                 ("keep", "유지", "#2C5AA0", "#2C5AA0"),
+                                                 ("up", "증액", "#2C7A3C", "#0B7A5C"),
+                                                 ("off", "OFF 권장", "#C0273A", "#C0273A")))
+                   + '</span></div></div>' if level == "소재" else '')
                 + '<div class="gc-table-scroll">'
                 + ('<div class="gc-bulk"><span class="n">0개 선택됨</span>'
                    '<button type="button" class="on" data-bulk="ON">ON</button>'
