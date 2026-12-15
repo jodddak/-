@@ -6541,7 +6541,7 @@ def render_creative_performance(creatives: pd.DataFrame):
 # 사이드바 그룹 네비게이션 (신규 — st.tabs() 대체)
 # ──────────────────────────────────────────────────────────────
 NAV_GROUPS = {
-    "GA 유입 리포트": ["채널 퍼널 리포트", "채널 성과", "소재별 성과", "월별 추이", "예산 관리",
+    "GA 유입 리포트": ["채널 퍼널 리포트", "채널 성과", "소재별 성과", "매출·ROAS 추이", "예산 관리",
                     "자사몰/GA 매출 분석", "GA 매체별 유입 경로"],
     "성과 리포트": ["종합 대시보드", "매체별 성과", "타겟팅별 성과",
                  "소재별 성과 (대행사)", "예산 현황"],
@@ -15548,7 +15548,7 @@ def _cp_media_frame(ad_spend, ga_daily, mst, channel_mix, budget, start: date, e
 # 나눈다(GFA 자사몰·외부몰·쇼핑검색·카카오모먼트). 그 밖의 GA 매체는 GA4 [소스/매체 × 기기]
 # 비중(desktop=PC, mobile·tablet=MO)으로 나누고, 나눌 근거가 없으면 '기기 미구분'으로 둔다.
 # ══════════════════════════════════════════════════════════════
-MT_SPLIT_FUNCS = ("GFA_자사몰", "GFA_외부몰", "네이버 쇼핑검색광고", "카카오모먼트")
+MT_SPLIT_FUNCS = ("GFA_자사몰", "GFA_외부몰", "네이버 쇼핑검색광고")
 MT_COLORS = {"PC": "#0CA678", "MO": "#63E6BE", "기기 미구분": "#DEE2E6", "ROAS": "#3B82F6"}
 
 
@@ -15594,8 +15594,8 @@ def _mt_month_rows(ad_spend, ga_daily, mst, channel_mix, budget, ms: date, me: d
                 subs = _cp_ext_report_split(p, "dev", ms, me)
             elif media == "네이버 쇼핑검색광고":
                 subs = _cp_shopping_device_split(p, ms, me)
-            elif media == KAKAO_MOMENT_CHANNEL:
-                subs = _cp_kakao_device_split(mst, p, ms, me)
+            # 카카오모먼트는 여기서 카카오 기기 API를 부르지 않는다 — 매출 PC/MO는 어차피 GA4 기기 비중이라
+            # 아래 공통 처리와 같고, 기간마다 카카오 API(5초당 1회 제한)를 부르면 주별·일별이 몇 분씩 걸렸다.
         except Exception:
             subs = []
         if subs:
@@ -15642,11 +15642,12 @@ def _mt_data(ad_spend, ga_daily, mst, channel_mix, budget, buckets: list) -> pd.
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
-def _mt_total(d: pd.DataFrame) -> pd.DataFrame:
-    """TOTAL — 채널 성과 '전체' 카드와 같은 기준: 광고비는 전부, 매출은 GA 기준 매체만."""
+def _mt_total(d: pd.DataFrame, all_basis: bool = False) -> pd.DataFrame:
+    """TOTAL — 채널 성과 '전체' 카드와 같은 기준: 광고비는 전부, 매출은 GA 기준 매체만.
+    all_basis=True(외부몰만 볼 때)는 채널 성과 '외부몰' 구분처럼 매체 신고 매출도 더한다."""
     if d.empty:
         return d
-    g = d[d["_basis"] != "매체"]
+    g = d if all_basis else d[d["_basis"] != "매체"]
     cost = d.groupby("month")["광고비"].sum()
     agg = g.groupby("month")[["매출", "구매", "PC", "MO", "기기 미구분"]].sum()
     out = agg.reindex(cost.index).fillna(0)
@@ -15686,7 +15687,7 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
     _roas = [v for v in t["ROAS"] if v is not None and v == v]
     _rmax = max(_roas + [OPS_KPI_ROAS_LOW]) * (1.45 if not compact else 1.3)
     _bar_top = [float(a) for a in (t["PC"] + t["MO"] + t["기기 미구분"])]
-    _ymax = (max(_bar_top) if _bar_top else 0) * (1.8 if (not compact and n <= 12) else 1.15) or 1
+    _ymax = (max(_bar_top) if _bar_top else 0) * (1.8 if not compact else 1.15) or 1
     _rstep = 50 if _rmax <= 400 else (100 if _rmax <= 1000 else (200 if _rmax <= 2000 else 500))
     # 큰 화면은 ROAS 선을 위쪽 띠(0%가 높이의 절반쯤)에 그려 막대·숫자와 덜 겹치게 한다
     _rtop = max(_roas + [OPS_KPI_ROAS_LOW])
@@ -15724,19 +15725,23 @@ def _mt_fig(t: pd.DataFrame, title: str, label_of: dict, partial: set, height: i
                    y=0.97 if not compact else 0.95, yref="container"),
         barmode="stack", height=height + (200 if not compact else 0), barcornerradius=6,
         font=dict(family=FONT, color=SUB),
-        margin=dict(l=10, r=64 if not compact else 52, t=86 if not compact else 40, b=10), plot_bgcolor="white", paper_bgcolor="white",
-        legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="center", x=0.5,
+        # 여백은 **고정**한다. automargin을 켜 두면 일별처럼 x축 글자가 많을 때 글자 기울기·여백을 서로
+        # 다시 계산하며 끝없이 다시 그려 브라우저가 멈췄다(2026-12-15).
+        margin=dict(l=(118 if not compact else 92), r=(64 if not compact else 52),
+                    t=(86 if not compact else 40), b=(118 if not compact else 52)),
+        plot_bgcolor="white", paper_bgcolor="white",
+        legend=dict(orientation="h", yanchor="top", y=(-0.2 if n <= 12 else -0.26), xanchor="center", x=0.5,
                     font=dict(size=12, color=INK, family=FONT), traceorder="normal", itemsizing="constant",
                     entrywidth=130, entrywidthmode="pixels"),
-        xaxis=dict(automargin=True, type="category", showgrid=False, showline=True, linecolor="#DEE2E6",
-                   ticks="", tickfont=dict(size=12 if not compact else 10, color="#495057")),
+        xaxis=dict(automargin=False, type="category", showgrid=False, showline=True, linecolor="#DEE2E6",
+                   ticks="", tickangle=(0 if n <= 12 else -40), tickfont=dict(size=12 if not compact else 10, color="#495057")),
         showlegend=not compact, hovermode="x unified" if not compact else "closest",
         hoverlabel=dict(bgcolor="white", bordercolor="#DEE2E6", font=dict(family=FONT, color=INK)),
         # 매출 축은 백만원 대신 **원 단위 전체 금액**(2026-12-14 요청)
         yaxis=dict(title=None, gridcolor=GRID, griddash="solid", zeroline=False, tickformat=",.0f",
-                   ticksuffix="원", range=[0, _ymax], automargin=True,
+                   ticksuffix="원", range=[0, _ymax], automargin=False,
                    tickfont=dict(size=11 if not compact else 10, color=SUB)),
-        yaxis2=dict(title=None, overlaying="y", side="right", showgrid=False, zeroline=False, automargin=True,
+        yaxis2=dict(title=None, overlaying="y", side="right", showgrid=False, zeroline=False, automargin=False,
                     range=_r_rng, tickvals=_r_ticks, ticktext=[f"{v:,}%" for v in _r_ticks], tickfont=dict(size=11 if not compact else 10, color=BLUE)),
         bargap=(0.55 if n <= 8 else 0.4) if n <= 16 else 0.25)
     return fig
@@ -15794,7 +15799,7 @@ def _mt_natural_end(unit: str, bs: date) -> date:
 
 def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budget=None):
     """기간별 추이 — 매체별 매출(PC/MO 쌓은 막대) + GA ROAS(곡선). 연간·월별·주별·일별·직접 선택."""
-    st.markdown("## 📈 월별 추이")
+    st.markdown("## 📈 매출·ROAS 추이")
     st.caption("막대 = 매출(PC·MO로 나눠 쌓음, 원) · 선 = GA ROAS · 점선 = 사내 기준 ROAS "
                f"{OPS_KPI_ROAS_LOW:.0f}%. 숫자는 **채널 성과와 같은 계산**이라 같은 기간을 채널 성과에서 보면 똑같습니다.")
     mst = media_master_frame(master)
@@ -15868,8 +15873,17 @@ def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budg
     if d.empty:
         st.info("선택한 기간에 광고비·매출 데이터가 없습니다.")
         return
+    # 구분(자사몰·외부몰·제로라운지) — 채널 성과 상단 구분 버튼과 같은 묶음. 외부몰을 고르면
+    # 쇼핑검색 외부몰·GFA 외부몰처럼 그 구분 매체만 남고, 합계도 그 매체들로 낸다.
+    _scopes = [x for x in ("자사몰", "외부몰", ZERO_SCOPE) if (d["구분"] == x).any()]
+    scope = _gc_choice("구분", ["TOTAL"] + _scopes, key="mt_scope") if _scopes else "TOTAL"
+    if scope != "TOTAL":
+        d = d[d["구분"] == scope]
+        if d.empty:
+            st.info(f"{scope} 매체에 이 기간 데이터가 없습니다.")
+            return
     order = (d.groupby("매체")["_order"].min().sort_values().index.tolist())
-    tot = _mt_total(d)
+    tot = _mt_total(d, all_basis=(scope == "외부몰"))
     _cols = ["광고비", "매출", "구매", "PC", "MO", "기기 미구분"]
 
     def _by(md):
@@ -15880,14 +15894,20 @@ def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budg
     # ── 매체 버튼 ──
     opts = ["TOTAL"] + order
     sel = _gc_choice("매체", opts, key="mt_media")
+    if sel not in opts:
+        sel = "TOTAL"
     if sel == "TOTAL":
         t = tot.set_index("month").reindex(keys).fillna(0)
         t.index.name = "month"
-        t, ttl = t.reset_index(), "TOTAL (채널 성과 '전체'와 같은 기준)"
+        t, ttl = t.reset_index(), ("TOTAL (채널 성과 '전체'와 같은 기준)" if scope == "TOTAL"
+                                   else f"{scope} 합계 ({' · '.join(order)})" if len(order) <= 4
+                                   else f"{scope} 합계")
     else:
         t, ttl = _by(sel), sel
     st.plotly_chart(_mt_fig(t, ttl, label_of, partial), use_container_width=True, key="mt_main")
-    if sel == "TOTAL":
+    if sel == "TOTAL" and scope == "외부몰":
+        st.caption("외부몰 합계 매출은 채널 성과 '외부몰' 구분과 같이 **매체 신고 매출**(쇼핑검색 광고 시스템·GFA 리포트)을 더한 값입니다.")
+    elif sel == "TOTAL":
         st.caption("TOTAL 매출은 GA 기준 매체만 더합니다(외부몰의 '매체 신고 매출'은 기준이 달라 빼고, 광고비는 전부 포함) — "
                    "채널 성과 상단 'GA 매출 ROAS' 카드와 같은 계산입니다.")
     elif (d.loc[d["매체"] == sel, "_basis"] == "매체").any():
@@ -27818,7 +27838,7 @@ def main():
         pass
 
     # 광고비를 쓰는 화면은 그리기 전에 '오전 이른 수집분'을 한 번 다시 받는다(크리테오 UTC 등).
-    if page in ("채널 퍼널 리포트", "채널 성과", "예산 관리", "소재별 성과", "월별 추이"):
+    if page in ("채널 퍼널 리포트", "채널 성과", "예산 관리", "소재별 성과", "매출·ROAS 추이"):
         if page != "채널 퍼널 리포트":          # 퍼널은 자기 화면에서 받는다
             _fresh = _ensure_spend_fresh()
             if _fresh:
@@ -27873,7 +27893,7 @@ def main():
             T("ad_spend_daily"), T("ga_channel_daily"), T("channel_mix_budget"),
             master=T("media_master"), budget=T("channel_budget"),
         )
-    elif page == "월별 추이":
+    elif page == "매출·ROAS 추이":
         render_monthly_trend_page(T("ad_spend_daily"), T("ga_channel_daily"), T("channel_mix_budget"),
                                   master=T("media_master"), budget=T("channel_budget"))
     elif page == "예산 관리":
