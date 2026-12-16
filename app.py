@@ -14608,8 +14608,9 @@ SPEND_SOURCE_PRIO = {"meta_api": 0, "google_ads_api": 0, "naver_api": 0, "kakao_
 #  · 노출·클릭을 원래 안 주는 출처: 카카오 비즈월렛 캐시 사용(광고비만)
 # 이 경우에만 노출·클릭(한 행)과 광고비(한 행)를 각각 '그 지표를 주는 출처 중 가장 우선'에서 가져온다.
 # 그 밖의 매체는 행 하나를 통째로 채택한다(섞지 않는다).
-SPEND_COSTLESS_SOURCES = {("네이버 브랜드검색광고", "naver_api"), ("카카오", "kakao_msg")}
-SPEND_DELIVERYLESS_SOURCES = {("카카오", "kakao_cash")}
+# 매체 이름은 표준 이름(_v4_canon_channel)으로 비교한다 — 저장된 이름이 '카카오'·'카카오톡 플친' 등으로 달라서.
+SPEND_COSTLESS_SOURCES = {("네이버 브랜드검색광고", "naver_api"), ("카카오톡 플친", "kakao_msg")}
+SPEND_DELIVERYLESS_SOURCES = {("카카오톡 플친", "kakao_cash")}
 
 
 def _resolve_spend_rows(rows: list, channel: str) -> dict:
@@ -14626,6 +14627,10 @@ def _resolve_spend_rows(rows: list, channel: str) -> dict:
     if not rows:
         return {"impressions": 0.0, "clicks": 0.0, "cost_incl_vat": 0.0, "cost_source": ""}
     order = sorted(rows, key=lambda r: (SPEND_SOURCE_PRIO.get(str(r.get("source")), 9), str(r.get("source"))))
+    try:
+        channel = _v4_canon_channel(channel) or channel
+    except Exception:
+        pass
     dlv = next((r for r in order if (channel, str(r.get("source"))) not in SPEND_DELIVERYLESS_SOURCES), None)
     cst = next((r for r in order if (channel, str(r.get("source"))) not in SPEND_COSTLESS_SOURCES), None)
     return {"impressions": float((dlv or {}).get("impressions") or 0),
