@@ -19,6 +19,7 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import re
 import time
 import urllib.parse
@@ -38,6 +39,20 @@ import plotly.express as px
 import streamlit as st
 import streamlit.components.v1 as components
 from PIL import Image
+
+# ── 로깅(2026-12-16 리뷰 P2-15) ────────────────────────────────────────
+# 데이터 경로(저장·동기화) 실패를 Streamlit Cloud 로그(Manage app → 로그)에 남긴다. 화면 동작은 그대로.
+logger = logging.getLogger("stco")
+if not logger.handlers:
+    _lh = logging.StreamHandler()
+    _lh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [stco] %(message)s"))
+    logger.addHandler(_lh)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+# ── 업로드 상한(2026-12-16 리뷰 P2-20) — 안전망. 평소 파일(수 MB·수만 행)보다 넉넉하게 잡았다.
+MAX_UPLOAD_MB = 100            # .streamlit/config.toml server.maxUploadSize 와 같게
+MAX_UPLOAD_ROWS = 500_000      # 업로드 파일 하나에서 한 표에 저장할 최대 행 수
 
 # 브라우저 탭 파비콘 + 메인 타이틀 배지. STCO 로고의 'S' 글자를 검정 정사각 타일에
 # 흰색으로 얹은 것이다.
@@ -1316,6 +1331,20 @@ def _supabase_raw_client():
 _supabase_raw_client.clear = lambda: _supabase_raw_client_for.clear()
 
 
+def _deploy_versions() -> str:
+    """지금 배포된 파이썬·패키지 버전(requirements 고정용, 리뷰 P2-22)."""
+    import sys as _sys
+    from importlib import metadata as _md
+    out = [f"python {_sys.version.split()[0]}"]
+    for p in ("streamlit", "pandas", "numpy", "openpyxl", "xlrd", "plotly", "supabase", "postgrest",
+              "python-dateutil", "google-analytics-data", "google-auth", "requests", "pillow", "kaleido"):
+        try:
+            out.append(f"{p}=={_md.version(p)}")
+        except Exception:
+            pass
+    return " · ".join(out)
+
+
 def _supabase_key_kind() -> tuple:
     """SUPABASE_KEY가 어떤 종류인지만 알려준다(값은 절대 내보내지 않음) — 리뷰 P0-4 점검용.
     sb_secret_/sb_publishable_ 접두어, 레거시 JWT면 payload의 role만 읽는다."""
@@ -1990,6 +2019,7 @@ def save_then_prune(name: str, df: pd.DataFrame, on_conflict: str, source_file: 
             q = q.lte(k, str(v))
         q.lt("uploaded_at", _stamp).execute()
     except Exception as e:
+        logger.exception("save_then_prune %s 옛 행 정리 실패", name)
         return n, f"새 데이터 {n:,}행은 저장했지만 옛 행 정리에 실패했습니다(숫자가 겹칠 수 있음): {str(e)[:160]}"
     return n, None
 
@@ -1999,6 +2029,18 @@ def _save_table_impl(name: str, df: pd.DataFrame, on_conflict: str, source_file:
         return 0
     if _au_write_blocked():          # 뷰어 세션 — 저장하지 않는다(오류 창 없이 0행)
         _SAVE_ERRORS[name] = "읽기 전용 계정이라 저장하지 않음"
+        return 0
+    # 업로드 파일(이름이 .xlsx/.xls/.csv)에서 온 저장은 행 수 상한을 둔다 — 잘못 인식한 파일이
+    # 표를 통째로 덮는 사고를 막는 안전망(P2-20). API 동기화는 해당 없음.
+    if (str(source_file or "").lower().endswith((".xlsx", ".xls", ".csv"))
+            and len(df) > MAX_UPLOAD_ROWS):
+        _SAVE_ERRORS[name] = (f"업로드 파일 '{source_file}'의 {len(df):,}행이 상한({MAX_UPLOAD_ROWS:,}행)을 넘어 "
+                              f"저장하지 않았습니다 — 파일 종류가 맞는지 확인해주세요")
+        logger.warning("save_table %s 거부: %s", name, _SAVE_ERRORS[name])
+        try:
+            st.sidebar.error(f"'{TABLES.get(name, name)}': {_SAVE_ERRORS[name]}")
+        except Exception:
+            pass
         return 0
     df = df.copy()
     # 같은 업로드 안에 동일 키(예: creative_performance라면 같은 날짜+매체+소재명) 행이 중복되면
@@ -2071,6 +2113,7 @@ def _save_table_impl(name: str, df: pd.DataFrame, on_conflict: str, source_file:
         # 중간 배치에서 실패하면 앞 배치는 이미 들어갔다 — 성공으로 보고하지 않고(0) 그 사실을 남긴다.
         _part = (f" — {len(records):,}행 중 {_done:,}행만 들어가고 멈춤(일부 저장)" if _done else "")
         _SAVE_ERRORS[name] = (str(e)[:400] + _part)
+        logger.exception("save_table %s 실패%s (source=%s)", name, _part, source_file)
         try:
             st.sidebar.error(f"'{TABLES.get(name, name)}' 저장 실패{_part} — Supabase에 해당 테이블이 있는지 "
                              f"확인해주세요. ({e})")
@@ -5933,6 +5976,13 @@ def render_upload_panel():
              "카카오 메시지/캐시 — 아무거나, **여러 개 한 번에** 넣으면 종류를 알아서 판단합니다.",
     )
     up_files = list(up_files or [])
+    # 업로드 크기 상한(P2-20) — 넘는 파일은 처리하지 않고 알린다
+    _too_big = [f for f in up_files if (getattr(f, "size", 0) or 0) > MAX_UPLOAD_MB * 1024 * 1024]
+    if _too_big:
+        for f in _too_big:
+            st.sidebar.error(f"'{getattr(f, 'name', '파일')}'은 {getattr(f, 'size', 0) / 1048576:,.0f}MB라 "
+                             f"상한({MAX_UPLOAD_MB}MB)을 넘어 처리하지 않았습니다.")
+        up_files = [f for f in up_files if f not in _too_big]
 
     KIND_LABELS = UPLOAD_KIND_LABELS
 
@@ -13326,6 +13376,50 @@ BG_SYNC_LABELS = {"ga_channel": "GA4 채널", "ad_spend": "매체 광고비", "a
                   "kakao_creative_rekey": "카카오 소재(캠페인별) 다시 받기"}
 
 
+SYNC_LOG_TABLE = "sync_log"
+
+
+@st.cache_resource(show_spinner=False)
+def _sync_log_box() -> dict:
+    return {"disabled": False}
+
+
+def _sync_rows_of(r):
+    """동기화 함수 결과에서 저장 행 수를 꺼낸다(모르면 None)."""
+    try:
+        if isinstance(r, tuple) and r and isinstance(r[0], (int, float)):
+            return int(r[0])
+        if isinstance(r, tuple) and len(r) >= 1 and isinstance(r[0], dict):
+            return int(sum(v for v in r[0].values() if isinstance(v, (int, float))))
+    except Exception:
+        pass
+    return None
+
+
+def _sync_log_write(job: str, t0: float, t1: float, msg: str, rows=None) -> None:
+    """동기화 결과 한 줄을 sync_log 표에 남긴다(2026-12-16 리뷰 P2-15). 표가 없으면 로그만 남기고
+    이후엔 시도하지 않는다 — 기록 실패가 동기화를 막으면 안 된다."""
+    box = _sync_log_box()
+    if box.get("disabled"):
+        return
+    try:
+        client = get_supabase_client()
+        if client is None:
+            return
+        client.table(SYNC_LOG_TABLE).insert({
+            "job": str(job)[:80],
+            "started_at": datetime.utcfromtimestamp(t0).isoformat(),
+            "finished_at": datetime.utcfromtimestamp(t1).isoformat(),
+            "duration_sec": round(float(t1 - t0), 1),
+            "ok": not bool(msg),
+            "rows": rows,
+            "message": str(msg or "")[:500],
+        }).execute()
+    except Exception as e:
+        box["disabled"] = True
+        logger.warning("sync_log 기록 안 함(표가 없거나 권한 없음): %s", str(e)[:200])
+
+
 def _bg_start(key: str, fn, tables, min_gap: int = 1800) -> bool:
     """fn()을 백그라운드에서 한 번 돌린다. 이미 도는 중이거나 min_gap초 안에 시도했으면 건너뛴다."""
     import time as _t
@@ -13346,6 +13440,8 @@ def _bg_start(key: str, fn, tables, min_gap: int = 1800) -> bool:
 
     def _run():
         msg = ""
+        r = None
+        _t0 = _t.time()
         try:
             with tlock:                      # 같은 표를 쓰는 작업끼리는 차례로
                 r = fn()
@@ -13357,6 +13453,10 @@ def _bg_start(key: str, fn, tables, min_gap: int = 1800) -> bool:
                 msg = r[:150]
         except Exception as e:
             msg = f"실패 — {str(e)[:120]}"
+            logger.exception("동기화 작업 %s 실패", key)
+        if msg:
+            logger.warning("동기화 작업 %s: %s", key, msg)
+        _sync_log_write(key, _t0, _t.time(), msg, _sync_rows_of(r))
         for tb in tables:
             try:
                 _load_table_raw.clear(tb)
@@ -17607,7 +17707,11 @@ tr.cp-selrow td{background:#EAF0FF;font-weight:800;color:#1E3A8A;border-top:2px 
             go = st.button("다시 받기", key="cp_resync", type="primary", use_container_width=True)
         if go:
             with st.spinner("매체별로 받아오는 중..."):
+                _t0r = time.time()
                 saved, errors = force_resync_ad_spend(min(rs, re_), max(rs, re_))
+                _sync_log_write("ad_spend_manual_resync", _t0r, time.time(),
+                                " · ".join(f"{k}: {str(v)[:60]}" for k, v in (errors or {}).items()),
+                                int(sum((saved or {}).values())))
             for k, v in saved.items():
                 (st.success if v else st.info)(f"{k}: {v}행")
             for k, v in errors.items():
@@ -28468,6 +28572,7 @@ def render_account_page():
     if _au_role() == "master":
         _kk, _kn = _supabase_key_kind()
         st.caption(f"🔑 Supabase 연결 키 종류: **{_kk}** — {_kn} (키 값은 표시하지 않습니다)")
+        st.caption("🧩 배포 환경: " + _deploy_versions())
     st.markdown(f"""<style>
     div[data-testid="stFormSubmitButton"] button {{ background:{THEME_COLORS["primary"]} !important;
         border:none !important; border-radius:10px !important; }}

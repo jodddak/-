@@ -1,0 +1,3 @@
+[server]
+# 업로드 파일 하나의 최대 크기(MB) — app.py MAX_UPLOAD_MB 와 같게 (2026-12-16 리뷰 P2-20)
+maxUploadSize = 100
