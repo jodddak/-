@@ -13381,7 +13381,7 @@ SYNC_LOG_TABLE = "sync_log"
 
 @st.cache_resource(show_spinner=False)
 def _sync_log_box() -> dict:
-    return {"disabled": False}
+    return {"retry_at": 0.0}
 
 
 def _sync_rows_of(r):
@@ -13400,7 +13400,7 @@ def _sync_log_write(job: str, t0: float, t1: float, msg: str, rows=None) -> None
     """동기화 결과 한 줄을 sync_log 표에 남긴다(2026-12-16 리뷰 P2-15). 표가 없으면 로그만 남기고
     이후엔 시도하지 않는다 — 기록 실패가 동기화를 막으면 안 된다."""
     box = _sync_log_box()
-    if box.get("disabled"):
+    if time.time() < float(box.get("retry_at") or 0):
         return
     try:
         client = get_supabase_client()
@@ -13416,8 +13416,33 @@ def _sync_log_write(job: str, t0: float, t1: float, msg: str, rows=None) -> None
             "message": str(msg or "")[:500],
         }).execute()
     except Exception as e:
-        box["disabled"] = True
-        logger.warning("sync_log 기록 안 함(표가 없거나 권한 없음): %s", str(e)[:200])
+        # 표가 없거나 권한이 없으면 30분 동안 쉬었다 다시 시도한다(표를 나중에 만들어도 저절로 붙게)
+        box["retry_at"] = time.time() + 1800
+        logger.warning("sync_log 기록 실패 — 30분 뒤 다시 시도: %s", str(e)[:200])
+
+
+def _sync_log_recent(limit: int = 15) -> tuple:
+    """(최근 동기화 기록 df, 오류 문구). 마스터 계정 관리 화면에서 본다."""
+    try:
+        client = get_supabase_client()
+        if client is None:
+            return pd.DataFrame(), "Supabase 연결 없음"
+        r = (client.table(SYNC_LOG_TABLE).select("*").order("id", desc=True).limit(limit).execute())
+        d = pd.DataFrame(r.data or [])
+    except Exception as e:
+        return pd.DataFrame(), str(e)[:200]
+    if d.empty:
+        return d, None
+    st_ = pd.to_datetime(d.get("started_at"), errors="coerce") + pd.Timedelta(hours=9)
+    out = pd.DataFrame({
+        "시작(KST)": st_.dt.strftime("%m/%d %H:%M:%S"),
+        "작업": d.get("job").map(lambda k: BG_SYNC_LABELS.get(k, k) if isinstance(k, str) else k),
+        "결과": d.get("ok").map(lambda v: "✅ 성공" if v else "⚠️ 실패·일부 실패"),
+        "소요(초)": pd.to_numeric(d.get("duration_sec"), errors="coerce"),
+        "행 수": pd.to_numeric(d.get("rows"), errors="coerce"),
+        "메시지": d.get("message").fillna(""),
+    })
+    return out, None
 
 
 def _bg_start(key: str, fn, tables, min_gap: int = 1800) -> bool:
@@ -28573,6 +28598,14 @@ def render_account_page():
         _kk, _kn = _supabase_key_kind()
         st.caption(f"🔑 Supabase 연결 키 종류: **{_kk}** — {_kn} (키 값은 표시하지 않습니다)")
         st.caption("🧩 배포 환경: " + _deploy_versions())
+        with st.expander("🗂️ 최근 동기화 기록 (sync_log)", expanded=False):
+            _sl, _sle = _sync_log_recent()
+            if _sle:
+                st.caption(f"기록을 못 읽었습니다 — {_sle}")
+            elif _sl.empty:
+                st.caption("아직 기록이 없습니다 — 다음 자동 동기화부터 쌓입니다.")
+            else:
+                st.dataframe(_sl, hide_index=True, use_container_width=True)
     st.markdown(f"""<style>
     div[data-testid="stFormSubmitButton"] button {{ background:{THEME_COLORS["primary"]} !important;
         border:none !important; border-radius:10px !important; }}
