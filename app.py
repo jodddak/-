@@ -14578,7 +14578,7 @@ def _cp_spend_by_channel(ad_spend: pd.DataFrame, start: date, end: date) -> pd.D
     """기간 내 매체별 노출·클릭·광고비.
 
     (날짜 × 매체)마다 출처 하나를 행 단위로 채택한다(_resolve_spend_rows). 네이버 브랜드검색처럼
-    정액이라 API가 집행액을 안 주는 매체만 광고비를 정액 계약 쪽에서 가져온다(SPEND_COSTLESS_SOURCES).
+    구조적으로 한쪽 지표만 주는 출처(브랜드검색 API·카카오 메시지/캐시)만 노출·클릭과 광고비를 나눠 가져온다.
     """
     cols = ["channel", "impressions", "clicks", "cost_incl_vat", "source"]
     daily = _spend_daily_resolved(ad_spend, start, end)
@@ -14602,36 +14602,36 @@ def _cp_spend_by_channel(ad_spend: pd.DataFrame, start: date, end: date) -> pd.D
 SPEND_SOURCE_PRIO = {"meta_api": 0, "google_ads_api": 0, "naver_api": 0, "kakao_api": 0,
                      "criteo_api": 0, "naver_gfa_api": 0, "kakao_msg": 0, "kakao_cash": 0,
                      "contract": 1, "manual": 2, "agency_weekly": 3, "budget_prorate": 4}
-# 매체 API가 **구조적으로 광고비를 안 주는** (매체, 출처) — 네이버 브랜드검색은 정액(보장형)이라 API가
-# 노출·클릭만 주고 집행액은 늘 0이다(관리자 화면도 '-'). 이 출처가 채택되면 노출·클릭은 그 행을 쓰고,
-# 광고비만 그다음 출처(정액 계약 일할 등)의 행에서 가져온다. 그 밖의 매체는 섞지 않는다.
-SPEND_COSTLESS_SOURCES = {("네이버 브랜드검색광고", "naver_api")}
+# **구조적으로 한쪽 지표만 주는** (매체, 출처) — 서로 경쟁하는 출처가 아니라 서로 다른 것을 재는 출처다.
+#  · 광고비를 원래 안 주는 출처: 네이버 브랜드검색 API(정액·보장형이라 노출·클릭만, 집행액은 늘 0),
+#    카카오톡 채널 메시지(발송→노출·클릭만, 발송 비용은 청구 안 됨)
+#  · 노출·클릭을 원래 안 주는 출처: 카카오 비즈월렛 캐시 사용(광고비만)
+# 이 경우에만 노출·클릭(한 행)과 광고비(한 행)를 각각 '그 지표를 주는 출처 중 가장 우선'에서 가져온다.
+# 그 밖의 매체는 행 하나를 통째로 채택한다(섞지 않는다).
+SPEND_COSTLESS_SOURCES = {("네이버 브랜드검색광고", "naver_api"), ("카카오", "kakao_msg")}
+SPEND_DELIVERYLESS_SOURCES = {("카카오", "kakao_cash")}
 
 
 def _resolve_spend_rows(rows: list, channel: str) -> dict:
     """같은 날·같은 매체의 출처별 행들 → 한 줄 (2026-12-16 리뷰 P1-6).
 
-    · **행 단위로 출처 하나를 채택**한다(지표마다 다른 출처를 섞지 않는다 — CTR·CPC가 어느 출처와도
-      안 맞는 합성 행이 생기던 문제).
+    · **행 단위로 출처 하나를 채택**한다(지표마다 '값이 있는' 출처를 따로 골라 섞지 않는다 — CTR·CPC가
+      어느 출처와도 안 맞는 합성 행이 생기던 문제).
     · 우선순위: SPEND_SOURCE_PRIO(낮을수록 우선) → 같으면 출처 이름 순(예전 정렬과 같은 결과, 결정적).
     · 확정 출처(우선순위가 가장 높은 행)의 **0원·음수(환불 조정)도 그대로 유효값**이다 — 꺼둔 날 API가
       0원을 줬는데 하위 출처(예산 일할 등)의 양수가 이겨 광고비가 부풀던 문제.
-    · 예외: SPEND_COSTLESS_SOURCES(API가 광고비를 원래 안 주는 매체)만 광고비를 다음 출처에서 가져온다.
+    · 예외: 구조적으로 한쪽 지표만 주는 출처(SPEND_COSTLESS_SOURCES·SPEND_DELIVERYLESS_SOURCES)는
+      노출·클릭과 광고비를 각각 그 지표를 주는 출처 중 가장 우선인 **행**에서 가져온다.
     rows: [{"source", "impressions", "clicks", "cost_incl_vat"}, ...]"""
     if not rows:
         return {"impressions": 0.0, "clicks": 0.0, "cost_incl_vat": 0.0, "cost_source": ""}
     order = sorted(rows, key=lambda r: (SPEND_SOURCE_PRIO.get(str(r.get("source")), 9), str(r.get("source"))))
-    top = order[0]
-    rec = {"impressions": float(top.get("impressions") or 0), "clicks": float(top.get("clicks") or 0),
-           "cost_incl_vat": float(top.get("cost_incl_vat") or 0), "cost_source": str(top.get("source") or "")}
-    if (channel, str(top.get("source"))) in SPEND_COSTLESS_SOURCES:
-        rest = [r for r in order[1:] if (channel, str(r.get("source"))) not in SPEND_COSTLESS_SOURCES]
-        if rest:
-            rec["cost_incl_vat"] = float(rest[0].get("cost_incl_vat") or 0)
-            rec["cost_source"] = str(rest[0].get("source") or "")
-        else:
-            rec["cost_source"] = ""         # 광고비를 주는 출처가 없다(0원 = 모름)
-    return rec
+    dlv = next((r for r in order if (channel, str(r.get("source"))) not in SPEND_DELIVERYLESS_SOURCES), None)
+    cst = next((r for r in order if (channel, str(r.get("source"))) not in SPEND_COSTLESS_SOURCES), None)
+    return {"impressions": float((dlv or {}).get("impressions") or 0),
+            "clicks": float((dlv or {}).get("clicks") or 0),
+            "cost_incl_vat": float((cst or {}).get("cost_incl_vat") or 0),
+            "cost_source": str((cst or {}).get("source") or "")}
 
 
 @st.cache_data(ttl=600, show_spinner=False)
