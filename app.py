@@ -19150,10 +19150,35 @@ def _gc_filter_rows(rows: pd.DataFrame, seg, item) -> pd.DataFrame:
     return out
 
 
-def _gc_zero_is_live(key, media, campaign, adset, status_map) -> bool:
-    """실적 0인 소재·광고그룹을 표에 남길지 — 직접 등록했거나(GFA) 매체 API상 지금 ON일 때만."""
-    if str((media or {}).get("src") or "") == "creative_inventory":
+def _gc_inventory_live(key, media, campaign, adset, status_map) -> bool:
+    """직접 등록한 소재(보고서에 없는 신규 소재 등록)를 실적 0으로 남길지.
+    매체 광고 목록(GFA API)에 같은 캠페인·광고그룹의 그 소재가 있으면 **지금 ON일 때만** 남긴다.
+    목록에서 못 찾으면(방금 만들어 아직 안 잡힌 소재 등) 남긴다.
+    예전엔 무조건 남겨서, 꺼진 지 한참 된 베스트_MO·쇼핑관심타겟 등록 소재가 매 기간 0줄로 떴다(2026-12-16)."""
+    ads = (status_map or {}).get(("__ads__", key[0])) or []
+    if not ads:
         return True
+    nk = _creative_image_key(str((media or {}).get("name") or key[1]).split("__", 1)[0])
+
+    def _ceq(a, b):
+        a, b = _gc_tgt_norm(a), _gc_tgt_norm(b)
+        return bool(a and b) and (a == b or a.endswith("_" + b) or b.endswith("_" + a))
+    camp = str(campaign or "").split(" · ")[0].strip()
+    hits = [a for a in ads if _creative_image_key(str(a.get("name") or "")) == nk
+            and (not camp or _ceq(a.get("campaign"), camp))]
+    if adset:
+        _h2 = [a for a in hits if _gc_tgt_norm(a.get("adset")) == _gc_tgt_norm(adset)]
+        hits = _h2 or hits
+    if not hits:
+        return True
+    return any(a.get("on") for a in hits)
+
+
+def _gc_zero_is_live(key, media, campaign, adset, status_map) -> bool:
+    """실적 0인 소재·광고그룹을 표에 남길지 — 직접 등록했거나(GFA) 매체 API상 지금 ON일 때만.
+    직접 등록한 소재도 매체 목록에서 꺼진 게 확인되면 뺀다(_gc_inventory_live)."""
+    if str((media or {}).get("src") or "") == "creative_inventory":
+        return _gc_inventory_live(key, media, campaign, adset, status_map)
     sm = status_map or {}
     tab = key[0]
     nk = _creative_image_key(str((media or {}).get("name") or key[1]).split("__", 1)[0])
@@ -24082,7 +24107,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     _zcb = _zc0.split(" · ")[0].strip()
                     _ikey = (_zk[0], _creative_image_key(str(_zv.get("name") or _zk[1]).split("__", 1)[0]),
                              _gc_tgt_norm(_zcb), _gc_tgt_norm(_za0))
-                    if _ikey in _inv_set or _gc_zero_is_live(_zk, _zv, _zc0, _za0, _status_map):
+                    if ((_ikey in _inv_set and _gc_inventory_live(_zk, _zv, _zc0, _za0, _status_map))
+                            or _gc_zero_is_live(_zk, _zv, _zc0, _za0, _status_map)):
                         _zero_groups.append((_zk, _zv, _zc0, _za0))
             # Remove truly empty rows before calculating buttons, totals and exports.
             if not rows.empty:
