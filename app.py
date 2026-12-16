@@ -1292,7 +1292,7 @@ def map_channel_group(channel_name: str) -> str:
 # 설정이 없으면 로컬 세션 메모리로 동작 (테스트용, 새로고침 시 초기화됨)
 # ──────────────────────────────────────────────────────────────
 @st.cache_resource
-def get_supabase_client():
+def _supabase_raw_client():
     try:
         from supabase import create_client
 
@@ -1300,6 +1300,94 @@ def get_supabase_client():
                              str(st.secrets["SUPABASE_KEY"]).strip())
     except Exception:
         return None
+
+
+def get_supabase_client():
+    """연결은 한 번 만들어 같이 쓰고(cache_resource), **호출할 때마다** 역할을 본다.
+    뷰어(읽기 전용) 세션이면 쓰기만 막은 클라이언트를 준다(2026-12-16 리뷰 P0-3). 백그라운드
+    동기화 스레드는 세션(역할) 정보가 없으므로 막지 않는다."""
+    _c = _supabase_raw_client()
+    if _c is None:
+        return None
+    return _RoClient(_c) if _au_write_blocked() else _c
+
+
+class AuthWriteBlocked(PermissionError):
+    """읽기 전용(뷰어) 세션의 DB 쓰기 시도."""
+
+
+def _au_write_blocked() -> bool:
+    """지금 쓰기를 막아야 하나 — **viewer로 로그인한 화면 세션**에서만 True.
+    백그라운드 스레드(ScriptRunContext 없음)·마스터·로그인 미설정 개방(open)은 False."""
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        if get_script_run_ctx() is None:
+            return False
+    except Exception:
+        return False
+    try:
+        return _au_role() == "viewer"
+    except Exception:
+        return False
+
+
+class _RoQuery:
+    """뷰어용 테이블 핸들 — 읽기(select)는 그대로, upsert·insert·update·delete는 막는다."""
+    _W = {"upsert", "insert", "update", "delete"}
+
+    def __init__(self, q, name):
+        self._q, self._name = q, name
+
+    def __getattr__(self, a):
+        if a in self._W:
+            def _deny(*_x, **_k):
+                raise AuthWriteBlocked(f"읽기 전용 계정은 저장할 수 없습니다 ({self._name})")
+            return _deny
+        return getattr(self._q, a)
+
+
+class _RoBucket:
+    def __init__(self, b):
+        self._b = b
+
+    def __getattr__(self, a):
+        if a in ("upload", "update", "remove", "move", "copy"):
+            def _deny(*_x, **_k):
+                raise AuthWriteBlocked("읽기 전용 계정은 이미지를 올릴 수 없습니다")
+            return _deny
+        return getattr(self._b, a)
+
+
+class _RoStorage:
+    def __init__(self, s):
+        self._s = s
+
+    def from_(self, bucket):
+        return _RoBucket(self._s.from_(bucket))
+
+    def __getattr__(self, a):
+        return getattr(self._s, a)
+
+
+class _RoClient:
+    """뷰어 세션용 Supabase 클라이언트. 로그인 계정 표(AUTH_TABLE)는 예외 — 뷰어도 마지막 로그인
+    시각·'내 비밀번호 변경'은 써야 한다(계정 추가·삭제는 화면에서 마스터만 보인다)."""
+
+    def __init__(self, c):
+        self._c = c
+
+    def table(self, name):
+        q = self._c.table(name)
+        return q if name == globals().get("AUTH_TABLE") else _RoQuery(q, name)
+
+    from_ = table
+
+    @property
+    def storage(self):
+        return _RoStorage(self._c.storage)
+
+    def __getattr__(self, a):
+        return getattr(self._c, a)
 
 
 def _local_store():
@@ -1573,7 +1661,7 @@ def _load_table_uncached(name: str) -> pd.DataFrame:
             df = _load_table_raw(name)
         except _LoadFailed:
             # 연결이 꼬였을 수 있으니 저장소 연결을 새로 만들어 한 번 더 받는다
-            get_supabase_client.clear()
+            _supabase_raw_client.clear()
             df = _load_table_raw(name)
     except _LoadFailed as e:
         df = pd.DataFrame()
@@ -1721,6 +1809,91 @@ def delete_channel_audience_for_date(as_of_date_value):
         st.sidebar.warning(f"기존 채널×오디언스 스냅샷 삭제 실패(무시하고 계속 진행합니다): {e}")
 
 
+# save_table 중복 키 정리 규칙(2026-12-16 리뷰 P1-9) ────────────────────────────────
+# 같은 업로드 안에 같은 키가 두 번 오면(같은 소재가 두 캠페인에 걸린 경우 등) **가산 지표만** 더한다.
+# 비율 지표(CTR·CPC·ROAS·CPA·전환율 등)를 더하면 의미 없는 값이 되므로, 분자·분모를 알면 다시 계산하고
+# 모르면 첫 값을 쓴다. 가산도 비율도 아닌 숫자(연·순위 등)는 첫 값.
+_SAVE_RATIO_RE = re.compile(r"(^|_)(ctr|cpc|cpa|cpm|cpv|cps|roas|cvr|aov|rate|ratio|share|pct|percent|avg|rank|position)($|_)")
+_SAVE_ADDITIVE_RE = re.compile(
+    r"(impression|imp$|imps|click|clk|cost|spend|amount|conversion|conv|revenue|rev$|_rev|sales|session|"
+    r"user|signup|purchase|transaction|view|order|count|cnt|qty|budget|reach|send|sent|open|visit|"
+    r"event|new$|returning|engaged)")
+# 비율 → (분자 후보, 분모 후보). 배율(%면 100, 소수면 1)은 원래 값에서 알아낸다.
+_SAVE_RATIO_FORMULA = {
+    "ctr": (("clicks",), ("impressions",)),
+    "cpc": (("cost_incl_vat", "cost", "cost_excl_vat"), ("clicks",)),
+    "cpa": (("cost_incl_vat", "cost", "cost_excl_vat"), ("conversions",)),
+    "roas": (("revenue",), ("cost_incl_vat", "cost", "cost_excl_vat")),
+    "cvr": (("conversions",), ("clicks",)),
+}
+
+
+def _save_col_kind(col: str) -> str:
+    c = str(col).lower()
+    if _SAVE_RATIO_RE.search(c):
+        return "ratio"
+    if _SAVE_ADDITIVE_RE.search(c):
+        return "add"
+    return "first"
+
+
+def _dedupe_for_upsert(df: pd.DataFrame, key_cols: list) -> tuple:
+    """(정리된 df, 정보). 정보: {"null_key_rows": 키가 None/NaN이라 뺀 행 수, "merged": 합친 중복 수}.
+    빈 문자열('')은 정상 키 값이다(ad_creative_daily adset='' 등)."""
+    info = {"null_key_rows": 0, "merged": 0}
+    if df is None or df.empty:
+        return df, info
+    keys = [k for k in key_cols if k in df.columns]
+    if keys:
+        _null = df[keys].isna().any(axis=1)
+        if _null.any():
+            info["null_key_rows"] = int(_null.sum())
+            df = df[~_null]
+    if df.empty or not keys or not df.duplicated(subset=keys, keep=False).any():
+        return df, info
+    info["merged"] = int(df.duplicated(subset=keys, keep="first").sum())
+
+    def _first(s):
+        return next((v for v in s if pd.notna(v) and v != ""), None)
+    agg_map, ratios = {}, []
+    for col in df.columns:
+        if col in keys:
+            continue
+        if pd.api.types.is_numeric_dtype(df[col]):
+            kind = _save_col_kind(col)
+            if kind == "add":
+                agg_map[col] = "sum"
+            else:
+                agg_map[col] = _first
+                if kind == "ratio":
+                    ratios.append(col)
+        else:
+            agg_map[col] = _first
+    out = df.groupby(keys, as_index=False, dropna=False, sort=False).agg(agg_map)
+    # 비율 다시 계산 — 원래 행에서 배율(× 100 등)을 알아내 같은 단위로
+    for col in ratios:
+        base = re.sub(r"^(ga_|d_|media_)", "", str(col).lower())
+        f = _SAVE_RATIO_FORMULA.get(base)
+        if not f:
+            continue
+        num = next((c for c in f[0] if c in df.columns), None)
+        den = next((c for c in f[1] if c in df.columns), None)
+        if not num or not den:
+            continue
+        n0 = pd.to_numeric(df[num], errors="coerce")
+        d0 = pd.to_numeric(df[den], errors="coerce")
+        r0 = pd.to_numeric(df[col], errors="coerce")
+        ok = (d0 > 0) & (n0 > 0) & r0.notna() & (r0 != 0)
+        if not ok.any():
+            continue
+        scale = float((r0[ok] / (n0[ok] / d0[ok])).median())
+        scale = 100.0 if abs(scale - 100.0) < 1.0 else (1.0 if abs(scale - 1.0) < 0.01 else scale)
+        nn = pd.to_numeric(out[num], errors="coerce")
+        dd = pd.to_numeric(out[den], errors="coerce")
+        out[col] = np.where(dd > 0, nn / dd.where(dd > 0) * scale, out[col])
+    return out, info
+
+
 _SAVE_ERRORS = {}      # 표별 마지막 저장 오류(백그라운드 동기화에선 사이드바 메시지가 안 보여서 따로 둔다)
 
 
@@ -1730,8 +1903,53 @@ def save_table(name: str, df: pd.DataFrame, on_conflict: str, source_file: str):
     return _save_table_impl(name, df, on_conflict, source_file)
 
 
+def save_then_prune(name: str, df: pd.DataFrame, on_conflict: str, source_file: str,
+                    eq: dict = None, gte: dict = None, lte: dict = None) -> tuple:
+    """**저장 먼저, 성공한 다음에** 같은 범위(eq·gte·lte)의 옛 행(이번 저장보다 먼저 들어온 것)만 지운다.
+    (2026-12-16 리뷰 P1-5) 예전엔 '지우고 저장'이라 저장이 실패하면 그 구간이 통째로 비었다.
+    새 데이터가 비었거나 저장이 (일부라도) 실패하면 아무것도 지우지 않는다.
+    돌려주는 값: (저장 행 수, 오류 문구 또는 None). 저장 실패면 행 수는 0."""
+    if df is None or df.empty:
+        return 0, "새 데이터가 비어 있어 기존 행을 그대로 둡니다."
+    _stamp = datetime.utcnow().isoformat()
+    n = save_table(name, df, on_conflict, source_file)
+    if not n:
+        return 0, ("저장 실패 — 기존 행은 그대로 둡니다: "
+                   + str(_SAVE_ERRORS.get(name) or f"{TABLES.get(name, name)} 테이블 확인 필요"))
+    eq, gte, lte = eq or {}, gte or {}, lte or {}
+    client = get_supabase_client()
+    try:
+        if client is None:
+            store = _local_store()
+            cur = store.get(name, pd.DataFrame())
+            if cur is not None and not cur.empty and "uploaded_at" in cur.columns:
+                m = cur["uploaded_at"].astype(str) < _stamp
+                for k, v in eq.items():
+                    m &= cur[k].astype(str) == str(v)
+                for k, v in gte.items():
+                    m &= cur[k].astype(str) >= str(v)
+                for k, v in lte.items():
+                    m &= cur[k].astype(str) <= str(v)
+                store[name] = cur[~m]
+            return n, None
+        q = client.table(TABLES[name]).delete()
+        for k, v in eq.items():
+            q = q.eq(k, str(v))
+        for k, v in gte.items():
+            q = q.gte(k, str(v))
+        for k, v in lte.items():
+            q = q.lte(k, str(v))
+        q.lt("uploaded_at", _stamp).execute()
+    except Exception as e:
+        return n, f"새 데이터 {n:,}행은 저장했지만 옛 행 정리에 실패했습니다(숫자가 겹칠 수 있음): {str(e)[:160]}"
+    return n, None
+
+
 def _save_table_impl(name: str, df: pd.DataFrame, on_conflict: str, source_file: str):
     if df is None or df.empty:
+        return 0
+    if _au_write_blocked():          # 뷰어 세션 — 저장하지 않는다(오류 창 없이 0행)
+        _SAVE_ERRORS[name] = "읽기 전용 계정이라 저장하지 않음"
         return 0
     df = df.copy()
     # 같은 업로드 안에 동일 키(예: creative_performance라면 같은 날짜+매체+소재명) 행이 중복되면
@@ -1742,16 +1960,17 @@ def _save_table_impl(name: str, df: pd.DataFrame, on_conflict: str, source_file:
     # 실제보다 훨씬 작게 저장되는 버그가 있었다. 그래서 중복 키가 있으면 숫자 컬럼은 합산하고,
     # 문자열/날짜 등 나머지 컬럼은 비어있지 않은 첫 값을 사용하도록 바꾼다.
     key_cols = [c.strip() for c in on_conflict.split(",")]
-    if df.duplicated(subset=key_cols, keep=False).any():
-        agg_map = {}
-        for col in df.columns:
-            if col in key_cols:
-                continue
-            if pd.api.types.is_numeric_dtype(df[col]):
-                agg_map[col] = "sum"
-            else:
-                agg_map[col] = lambda s: next((v for v in s if pd.notna(v) and v != ""), None)
-        df = df.groupby(key_cols, as_index=False).agg(agg_map)
+    df, _dd = _dedupe_for_upsert(df, key_cols)
+    if _dd.get("null_key_rows"):
+        # 키가 빈(None/NaN) 행은 upsert할 수 없다 — 조용히 버리지 않고 알린다(리뷰 P1-9)
+        _SAVE_ERRORS[name] = (f"키({', '.join(key_cols)})가 비어 저장하지 못한 행 {_dd['null_key_rows']}개 "
+                              f"— 원본 파일·응답을 확인해주세요")
+        try:
+            st.sidebar.warning(f"'{TABLES.get(name, name)}': {_SAVE_ERRORS[name]}")
+        except Exception:
+            pass
+    if df.empty:
+        return 0
     df["source_file"] = source_file
     df["uploaded_at"] = datetime.utcnow().isoformat()
 
@@ -1779,6 +1998,7 @@ def _save_table_impl(name: str, df: pd.DataFrame, on_conflict: str, source_file:
         return len(df)
 
     records = df.to_dict(orient="records")
+    _done = 0                      # 이미 커밋된 행 수(500행씩) — 중간 실패 시 '일부만 들어감'을 알린다
     try:
         for i in range(0, len(records), 500):
             # Supabase 앞단(cloudflare)이 가끔 HTML '400/5xx Bad Request'를 돌려준다 — 같은 요청을
@@ -1795,16 +2015,21 @@ def _save_table_impl(name: str, df: pd.DataFrame, on_conflict: str, source_file:
                         raise
                     time.sleep(1.5 * (_try + 1))
                     client = get_supabase_client() or client
+            _done = min(i + 500, len(records))
     except Exception as e:
         # 예: creative_performance처럼 Supabase에 아직 테이블을 안 만든 경우 — 이 테이블만 건너뛰고
         # 나머지 저장(주간/월별/매체 등)은 정상 진행되도록 전체 저장 흐름을 막지 않는다.
-        _SAVE_ERRORS[name] = str(e)[:400]
+        # 중간 배치에서 실패하면 앞 배치는 이미 들어갔다 — 성공으로 보고하지 않고(0) 그 사실을 남긴다.
+        _part = (f" — {len(records):,}행 중 {_done:,}행만 들어가고 멈춤(일부 저장)" if _done else "")
+        _SAVE_ERRORS[name] = (str(e)[:400] + _part)
         try:
-            st.sidebar.error(f"'{TABLES.get(name, name)}' 저장 실패 — Supabase에 해당 테이블이 있는지 확인해주세요. ({e})")
+            st.sidebar.error(f"'{TABLES.get(name, name)}' 저장 실패{_part} — Supabase에 해당 테이블이 있는지 "
+                             f"확인해주세요. ({e})")
         except Exception:
             pass
         return 0
-    _SAVE_ERRORS.pop(name, None)
+    if not _dd.get("null_key_rows"):
+        _SAVE_ERRORS.pop(name, None)
     return len(df)
 
 
@@ -4196,6 +4421,41 @@ def format_display(df: pd.DataFrame) -> pd.DataFrame:
 KOR_COLS_REV = {v: k for k, v in KOR_COLS.items()}
 
 
+# ── HTML 이스케이프 (2026-12-16 리뷰 P0-2) ─────────────────────────
+# 소재명·채널명·URL은 대행사 파일·매체 API·GA UTM에서 오는 외부 값이라, 표에 넣기 전에 전부
+# 이스케이프한다. 일부러 HTML을 넣는 칸(썸네일 <img> 등)은 html_cols로 따로 지정해 그대로 둔다.
+_SAFE_IMG_SCHEMES = ("https://", "http://", "data:image/")
+
+
+def _esc(v, quote: bool = True) -> str:
+    """외부 값 → HTML 텍스트/속성용. 이미 이스케이프된 값(&amp; 등)은 한 번 풀었다가 다시 감싸
+    두 번 감싸져 '&amp;amp;'로 보이는 일이 없게 한다."""
+    import html as _h
+    return _h.escape(_h.unescape(str(v if v is not None else "")), quote=quote)
+
+
+def _safe_img_src(u) -> str:
+    """이미지 주소 — http(s)·data:image만 허용(javascript: 등 차단), 속성용 이스케이프. 안 되면 ''."""
+    import html as _h
+    t = _h.unescape(str(u or "")).strip()
+    if not t or not t.lower().startswith(_SAFE_IMG_SCHEMES):
+        return ""
+    return _h.escape(t, quote=True)
+
+
+def _gc_safe_key_html(key) -> str:
+    """소재별 성과 줄 이름. 이름 + <span class="gc-sub">설명</span> 꼴만 HTML로 살리고,
+    이름·설명 글자는 이스케이프한다(그 밖의 태그는 글자로 보인다)."""
+    t = str(key if key is not None else "")
+    _o, _c = '<span class="gc-sub">', "</span>"
+    if _o in t:
+        head, _, sub = t.partition(_o)
+        if sub.endswith(_c):
+            sub = sub[: -len(_c)]
+        return f"{_esc(head)}{_o}{_esc(sub)}{_c}"
+    return _esc(t)
+
+
 def render_html_table(table: pd.DataFrame, raw: pd.DataFrame = None, raw_label_map: dict = None):
     """pandas Styler(jinja2 의존) 없이 순수 HTML로 표를 그린다.
     ▲(상승)는 빨간색, ▼(하락)는 파란색 글씨로 표시하고, 인덱스는 표시하지 않는다.
@@ -4218,12 +4478,12 @@ def render_html_table(table: pd.DataFrame, raw: pd.DataFrame = None, raw_label_m
 
     if sortable_keys:
         thead = "".join(
-            f'<th class="stco-sortable" data-key="{sortable_keys[c]}">{c} <span class="stco-sort-arrow">⇅</span></th>'
-            if c in sortable_keys else f"<th>{c}</th>"
+            f'<th class="stco-sortable" data-key="{_esc(sortable_keys[c])}">{_esc(c)} <span class="stco-sort-arrow">⇅</span></th>'
+            if c in sortable_keys else f"<th>{_esc(c)}</th>"
             for c in cols
         )
     else:
-        thead = "".join(f"<th>{c}</th>" for c in cols)
+        thead = "".join(f"<th>{_esc(c)}</th>" for c in cols)
 
     # TOTAL 행이 맨 위/맨 아래 중 어느 쪽에 있는지에 따라, 정렬 후에도 같은 위치에 고정한다.
     total_pin = "top" if (not table.empty and str(table.iloc[0][cols[0]]).strip() == "TOTAL") else "bottom"
@@ -4266,7 +4526,7 @@ def render_html_table(table: pd.DataFrame, raw: pd.DataFrame = None, raw_label_m
                 raw_val = raw.iloc[raw_idx][sort_col]
                 if pd.notna(raw_val):
                     data_attr = f' data-value="{float(raw_val)}"'
-            cells.append(f'<td{colspan} style="{style}"{data_attr}>{text}</td>')
+            cells.append(f'<td{colspan} style="{style}"{data_attr}>{_esc(text, quote=False)}</td>')
         row_class = ' class="stco-total-row"' if is_total else ""
         row_htmls.append(f"<tr{row_class}>{''.join(cells)}</tr>")
         if not is_total:
@@ -4404,12 +4664,14 @@ CREATIVE_SORT_COLS = {
 }
 
 
-def render_sortable_creative_table(show: pd.DataFrame, raw: pd.DataFrame):
+def render_sortable_creative_table(show: pd.DataFrame, raw: pd.DataFrame, html_cols=()):
     """소재별 성과 표 전용 렌더러. render_html_table과 모양은 같지만, 노출/클릭/CTR/CPC/전환/ROAS
     헤더를 클릭하면 오름차순↔내림차순으로 재정렬된다 (TOTAL 행은 항상 맨 위 고정).
     show: korify+format_display를 거친 화면표시용 표 (맨 위 TOTAL 행 포함, 문자열 포맷).
     raw : TOTAL 행을 제외한, show의 데이터 행과 같은 순서의 원본(raw, 숫자) 값 표
-          (정렬 기준값을 문자열이 아니라 실제 숫자로 비교하기 위해 필요)."""
+          (정렬 기준값을 문자열이 아니라 실제 숫자로 비교하기 위해 필요).
+    html_cols: 일부러 HTML을 넣은 칸(썸네일 <img>) — 이 칸만 이스케이프하지 않는다. 나머지는 전부 이스케이프."""
+    html_cols = set(html_cols or ())
     if show.empty:
         st.caption("데이터가 아직 없습니다.")
         return
@@ -4420,10 +4682,10 @@ def render_sortable_creative_table(show: pd.DataFrame, raw: pd.DataFrame):
         sort_key = CREATIVE_SORT_COLS.get(c)
         if sort_key:
             thead_cells.append(
-                f'<th class="stco-sortable" data-key="{sort_key}">{c} <span class="stco-sort-arrow">⇅</span></th>'
+                f'<th class="stco-sortable" data-key="{_esc(sort_key)}">{_esc(c)} <span class="stco-sort-arrow">⇅</span></th>'
             )
         else:
-            thead_cells.append(f"<th>{c}</th>")
+            thead_cells.append(f"<th>{_esc(c)}</th>")
     thead = "".join(thead_cells)
 
     row_htmls = []
@@ -4441,7 +4703,7 @@ def render_sortable_creative_table(show: pd.DataFrame, raw: pd.DataFrame):
                 raw_val = raw.iloc[raw_idx][sort_key]
                 if pd.notna(raw_val):
                     data_attr = f' data-value="{float(raw_val)}"'
-            cells.append(f"<td{data_attr}>{text}</td>")
+            cells.append(f"<td{data_attr}>{text if c in html_cols else _esc(text, quote=False)}</td>")
         row_class = ' class="stco-total-row"' if is_total else ""
         row_htmls.append(f"<tr{row_class}>{''.join(cells)}</tr>")
         if not is_total:
@@ -5474,13 +5736,15 @@ def save_uploaded_file(f, kind: str) -> str:
         save_table("channel_snapshot", result["channel_snapshot"], "as_of_month,channel", name)
         save_table("ga_source", result["ga"], "as_of_date,source_medium", name)
         save_table("daily_overview", result["daily"], "report_date", name)
-        delete_creative_performance_for_date(as_of)
-        n7 = save_table("creative_performance", creatives_df,
-                        "as_of_date,channel,creative", name)
-        delete_channel_audience_for_date(as_of)
-        n8 = save_table("channel_audience_snapshot",
-                        result.get("channel_audience", pd.DataFrame()),
-                        "as_of_date,channel,audience_type", name)
+        # 같은 기준일의 옛 스냅샷은 **새 스냅샷 저장이 성공한 다음에** 지운다(리뷰 P1-5)
+        n7, _e7 = save_then_prune("creative_performance", creatives_df,
+                                  "as_of_date,channel,creative", name, eq={"as_of_date": as_of})
+        n8, _e8 = save_then_prune("channel_audience_snapshot",
+                                  result.get("channel_audience", pd.DataFrame()),
+                                  "as_of_date,channel,audience_type", name, eq={"as_of_date": as_of})
+        for _e in (_e7, _e8):
+            if _e and not _e.startswith("새 데이터가 비어"):
+                st.sidebar.warning(_e)
         save_table("agency_notes", result.get("agency_notes", pd.DataFrame()),
                    "as_of_date", name)
         return f"기준일 {as_of} · 소재 {n7}건 · 타겟팅 {n8}건"
@@ -5865,16 +6129,18 @@ def render_upload_panel():
             n4 = save_table("channel_snapshot", result["channel_snapshot"], "as_of_month,channel", file.name)
             n5 = save_table("ga_source", result["ga"], "as_of_date,source_medium", file.name)
             n6 = save_table("daily_overview", result["daily"], "report_date", file.name)
-            delete_creative_performance_for_date(today)
-            n7 = save_table(
+            # 같은 기준일의 옛 스냅샷은 **새 스냅샷 저장이 성공한 다음에** 지운다(리뷰 P1-5)
+            n7, _e7 = save_then_prune(
                 "creative_performance", creatives_df,
-                "as_of_date,channel,creative", file.name,
+                "as_of_date,channel,creative", file.name, eq={"as_of_date": today},
             )
-            delete_channel_audience_for_date(today)
-            n8 = save_table(
+            n8, _e8 = save_then_prune(
                 "channel_audience_snapshot", result.get("channel_audience", pd.DataFrame()),
-                "as_of_date,channel,audience_type", file.name,
+                "as_of_date,channel,audience_type", file.name, eq={"as_of_date": today},
             )
+            for _e in (_e7, _e8):
+                if _e and not _e.startswith("새 데이터가 비어"):
+                    st.sidebar.warning(_e)
             n9 = save_table(
                 "agency_notes", result.get("agency_notes", pd.DataFrame()),
                 "as_of_date", file.name,
@@ -6489,10 +6755,10 @@ def _render_creative_table(fc: pd.DataFrame, channel_name: str = None):
         # 받아오느라 느려진다. 지연 로딩을 걸면 실제로 눈에 보이는 것만 받는다.
         agg["creative_image"] = agg["image_url"].map(
             lambda u: (
-                f'<img src="{u}" loading="lazy" decoding="async" width="140" height="140" '
+                f'<img src="{_safe_img_src(u)}" loading="lazy" decoding="async" width="140" height="140" '
                 f'style="height:140px;width:140px;border-radius:8px;object-fit:cover;'
                 f'background:#EFEEE6;">'
-                if isinstance(u, str) and u else ""
+                if isinstance(u, str) and _safe_img_src(u) else ""
             )
         )
         display_cols.append("creative_image")
@@ -6518,7 +6784,8 @@ def _render_creative_table(fc: pd.DataFrame, channel_name: str = None):
     total_show = format_display(pd.DataFrame([total_row])[display_cols])
     show = pd.concat([total_show, show], ignore_index=True)
 
-    render_sortable_creative_table(korify(show), agg)
+    render_sortable_creative_table(korify(show), agg,
+                                   html_cols={KOR_COLS["creative_image"]} if has_image else ())
 
     # 엑셀 다운로드에는 이미지 썸네일(HTML) 대신 원본 URL을 남긴다.
     dl_cols = [c for c in display_cols if c != "creative_image"]
@@ -8704,16 +8971,9 @@ def refetch_ga4_channel_range(lookup: dict, start: date, end: date):
         return 0, f"GA4 조회 실패: {e}"
     if fresh is None or fresh.empty:
         return 0, "GA4에서 받은 데이터가 없어 지우지 않았습니다."
-    cl = get_supabase_client()
-    if cl is not None:
-        try:
-            (cl.table(TABLES["ga_channel_daily"]).delete()
-             .gte("report_date", str(start)).lte("report_date", str(end)).execute())
-        except Exception as e:
-            return 0, f"기존 행 삭제 실패: {e}"
-    n = save_table("ga_channel_daily", fresh, "report_date,source_medium,user_type",
-                   "GA4 기간 재수집")
-    return n, None
+    # 저장 먼저, 성공하면 그 기간의 옛 행만 지운다(리뷰 P1-5)
+    return save_then_prune("ga_channel_daily", fresh, "report_date,source_medium,user_type",
+                           "GA4 기간 재수집", gte={"report_date": start}, lte={"report_date": end})
 
 
 def backfill_ga4_range(kind: str, channel_map: dict, start: date, end: date):
@@ -8780,14 +9040,17 @@ def sync_ga4_channel_daily(existing: pd.DataFrame, channel_map: dict, force_full
         return 0, None, None, f"GA4 조회 실패: {e}"
     if df.empty:
         return 0, start, end, "GA4에서 받아온 데이터가 0행입니다 (속성ID/뷰어 권한 확인 필요)"
-    # 소재 쪽과 같은 이유로, 받아온 뒤 그 구간을 비우고 넣는다(사라진 행까지 반영).
-    delete_ga_rows_in_range("ga_channel_daily", start, end)
-    n = save_table("ga_channel_daily", df, "report_date,source_medium,user_type", "GA4 API")
+    # 소재 쪽과 같은 이유로 그 구간의 사라진 행까지 반영한다 — **저장 성공 후** 옛 행만 지운다.
+    n, _perr = save_then_prune("ga_channel_daily", df, "report_date,source_medium,user_type", "GA4 API",
+                               gte={"report_date": start}, lte={"report_date": end})
     if not n:
         return 0, start, end, (
-            "GA4에서 데이터는 받았지만 Supabase 저장에 실패했습니다 — "
-            "ga_channel_daily 테이블이 없을 수 있습니다(ga4_tables.sql 실행 필요)"
+            "GA4에서 데이터는 받았지만 Supabase 저장에 실패했습니다(기존 행은 그대로) — "
+            + (_SAVE_ERRORS.get("ga_channel_daily")
+               or "ga_channel_daily 테이블이 없을 수 있습니다(ga4_tables.sql 실행 필요)")
         )
+    if _perr:
+        return n, start, end, _perr
     if _deep:
         _ga4_deep_mark("channel")
     return n, start, end, None
@@ -10749,10 +11012,25 @@ def fetch_naver_search_spend(start: date, end: date) -> pd.DataFrame:
             "fields": _json.dumps(["salesAmt", "impCnt", "clkCnt"]),
             "timeRange": _json.dumps({"since": str(d), "until": str(d)}),
         }
-        r = requests.get(NAVER_API_BASE + path, headers=_naver_headers("GET", path, cfg),
-                         params=params, timeout=60)
+        r = None
+        for _try in range(3):              # 429·5xx는 잠깐 쉬었다 두 번까지 다시(지수 백오프)
+            r = requests.get(NAVER_API_BASE + path, headers=_naver_headers("GET", path, cfg),
+                             params=params, timeout=60)
+            if r.status_code != 429 and r.status_code < 500:
+                break
+            time.sleep(2 ** _try)
         if r.status_code >= 400:
-            raise RuntimeError(f"통계 조회 실패({r.status_code}, {d}): {r.text[:200]}")
+            _msg = f"통계 조회 실패({r.status_code}, {d}): {r.text[:200]}"
+            if not rows:
+                raise RuntimeError(_msg)
+            # 앞 날짜는 받았다 — 버리지 않고 돌려주고, 끊긴 사실을 알린다(리뷰 P1-8)
+            _part = pd.DataFrame(rows).groupby(
+                ["report_date", "channel", "source"], as_index=False
+            ).agg(cost_incl_vat=("cost_incl_vat", "sum"), impressions=("impressions", "sum"),
+                  clicks=("clicks", "sum"))
+            _part.attrs["partial_error"] = _msg
+            _part.attrs["fetched_until"] = str(d - timedelta(days=1))
+            return _part
         for item in (r.json() or {}).get("data", []):
             ch = ch_by_id.get(item.get("id"))
             if not ch:
@@ -12932,6 +13210,37 @@ AD_SPEND_LOOKBACK_DAYS = 30
 # 움직이고, 다른 매체도 무효 트래픽을 걸러내며 비용이 소폭 바뀐다. 예전엔 3일만 다시 받아서
 # 나흘 전 데이터가 낡은 채로 굳어 있었다.
 AD_SPEND_RESYNC_TAIL_DAYS = 8
+# 커버리지 점검(2026-12-16 리뷰 P1-7) — 보통은 '마지막 날짜 − 8일'부터만 다시 받아서, 토큰 만료 등으로
+# 며칠 실패한 뒤 복구되면 그보다 오래된 빈 날짜가 영영 안 채워졌다. 최근 35일 중 그 출처 행이
+# **하나도 없는 날**이 있으면 그날부터 다시 받는다(출처별 하루 한 번만 시도).
+AD_SPEND_COVERAGE_DAYS = 35
+
+
+def _spend_coverage_gap_start(existing: pd.DataFrame, source: str, end: date,
+                              days: int = AD_SPEND_COVERAGE_DAYS):
+    """출처(source)의 최근 days일 중 행이 하나도 없는 가장 이른 날짜. 없거나 판단 불가면 None.
+    그 출처가 처음 들어온 날 이전은 구멍으로 보지 않는다(새로 붙인 매체를 과거까지 받지 않게)."""
+    if (existing is None or existing.empty or not source
+            or not {"source", "report_date"} <= set(existing.columns)):
+        return None
+    e = existing[existing["source"].astype(str) == str(source)]
+    if e.empty:
+        return None
+    ds = set(pd.to_datetime(e["report_date"], errors="coerce").dropna().dt.date)
+    if not ds:
+        return None
+    d = max(min(ds), end - timedelta(days=days - 1))
+    while d <= end:
+        if d not in ds:
+            return d
+        d += timedelta(days=1)
+    return None
+
+
+@st.cache_resource(show_spinner=False)
+def _spend_cov_box() -> dict:
+    """{fetcher 라벨: 마지막으로 구멍 메우기를 시도한 날} — 같은 구멍을 하루 여러 번 다시 받지 않게."""
+    return {}
 
 
 # 자동 동기화 시간 제한 — '느리면 건너뛴다'가 아니라 '완전히 멈춘 걸 풀어준다'가 목적이다.
@@ -13251,6 +13560,17 @@ def sync_ad_spend(existing: pd.DataFrame, only=None, unlimited: bool = False,
         start = _start_for(label)
         if force_start is not None:
             start = min(start, force_start)
+        # 오래된 구멍(마지막 날짜 − 8일보다 앞)이 있으면 그날부터 — 출처별 하루 한 번
+        try:
+            _gap = _spend_coverage_gap_start(existing, AD_SPEND_FETCHER_SOURCE.get(label, ""), end)
+            _cb = _spend_cov_box()
+            if _gap is not None and _gap < start and _cb.get(label) != today:
+                _cb[label] = today
+                if progress:
+                    progress(f"🔎 {label} 빈 날짜 {_gap}부터 다시 받습니다")
+                start = _gap
+        except Exception:
+            pass
         # 크리테오는 일별 1회 호출이라 가볍다 → 매번 이번 달 1일부터 다시 받아 관리자와 통째로 맞춘다.
         # 8일 꼬리만 다시 받다 보니 시간대(KST→UTC) 바꾸기 전 10/1~10/19 값이 그대로 남아,
         # 채널 성과 크리테오가 관리자보다 노출 1,041·클릭 1 적었다(2026-10-28).
@@ -13273,14 +13593,24 @@ def sync_ad_spend(existing: pd.DataFrame, only=None, unlimited: bool = False,
             if progress:
                 progress(f"⚠️ {label} 실패 — {str(e)[:80]}")
             continue
+        _attrs = dict(getattr(df, "attrs", {}) or {}) if df is not None else {}
         df = _spend_zero_fill(df, label, start, end, _existing_keys)
+        if df is not None:
+            df.attrs = _attrs
         if df is None or df.empty:
+            _pb = _spend_fetch_problems(df)
+            if _pb:
+                errors[label] = " · ".join(_pb)
             continue
         n = save_table("ad_spend_daily", df, "report_date,channel,source", f"{label} API")
         saved[label] = n
         total += n
+        # 부분 실패(일부 계정·중간 끊김·저장 0행)는 성공(✅)으로 보이지 않게 오류로 올린다
+        _pb = _spend_fetch_problems(df, n)
+        if _pb:
+            errors[label] = " · ".join(_pb)
         if progress:
-            progress(f"✅ {label} {n:,}행")
+            progress((f"⚠️ {label} {n:,}행 — " + " · ".join(_pb)) if _pb else f"✅ {label} {n:,}행")
     return total, saved, errors
 
 
@@ -13343,9 +13673,11 @@ def _auto_topup_ga_creative_work(box: dict, days: int = 4) -> str:
             new_conv = float(pd.to_numeric(df.get("conversions"), errors="coerce").fillna(0).sum())
             if new_conv <= float(b.get(d, 0)):
                 continue                       # 새로 받아도 늘지 않으면 그대로 둔다
-            delete_ga_rows_in_range("ga_creative_daily", d, d)
-            save_table("ga_creative_daily", df,
-                       "report_date,source_medium,campaign,creative,user_type", "GA4 소재 보충")
+            _n, _perr = save_then_prune("ga_creative_daily", df,
+                                        "report_date,source_medium,campaign,creative,user_type",
+                                        "GA4 소재 보충", gte={"report_date": d}, lte={"report_date": d})
+            if not _n:
+                continue                       # 저장 실패 — 옛 행 그대로, 성공으로 세지 않는다
             fixed.append(f"{d:%m/%d}")
         if fixed:
             try:
@@ -13430,6 +13762,23 @@ def _auto_resync_early_spend() -> str:
         return f"광고비 재동기화 건너뜀 — {str(_e)[:120]}"
 
 
+def _spend_fetch_problems(df, n_saved=None) -> list:
+    """광고비 응답·저장의 '부분 실패'를 글로 모은다(2026-12-16 리뷰 P1-8). 빈 리스트면 완전 성공.
+    · failed_channels: 메타처럼 계정별로 받다가 일부 계정만 실패
+    · partial_error : 기간 중간에 끊겨 앞 날짜까지만 받음(fetched_until)
+    · n_saved == 0  : 받은 행이 있는데 저장이 0행"""
+    out = []
+    attrs = dict(getattr(df, "attrs", {}) or {}) if df is not None else {}
+    if attrs.get("failed_channels"):
+        out.append("일부 계정 실패(" + ", ".join(map(str, attrs["failed_channels"])) + ")")
+    if attrs.get("partial_error"):
+        _u = attrs.get("fetched_until")
+        out.append((f"{_u}까지만 받음 — " if _u else "중간에 끊김 — ") + str(attrs["partial_error"])[:160])
+    if n_saved is not None and df is not None and not df.empty and not n_saved:
+        out.append("받은 데이터 저장 실패 — " + str(_SAVE_ERRORS.get("ad_spend_daily") or "Supabase 저장 오류")[:160])
+    return out
+
+
 def _spend_zero_fill(df, label: str, start: date, end: date, existing_keys: set = None):
     """API가 성공했는데 행이 없는 날(그날 꺼져 있었음)을 **광고비 0원 행**으로 채운다.
 
@@ -13446,6 +13795,13 @@ def _spend_zero_fill(df, label: str, start: date, end: date, existing_keys: set 
     if not src or df is None or df.empty or "channel" not in df.columns:
         return df
     failed = set(getattr(df, "attrs", {}).get("failed_channels", []))
+    # 중간에 끊긴 응답이면 받은 날짜까지만 0원을 채운다(못 받은 날을 '꺼짐'으로 만들면 안 된다)
+    _fu = getattr(df, "attrs", {}).get("fetched_until")
+    if _fu is not None:
+        try:
+            end = min(end, pd.to_datetime(_fu).date())
+        except Exception:
+            return df
     chans = {c for c in df["channel"].astype(str).unique() if c and c not in failed}
     have = {(c, d) for c, d in zip(df["channel"].astype(str),
                                    pd.to_datetime(df["report_date"]).dt.date)}
@@ -14221,10 +14577,8 @@ def _cp_ga_breakdown(ga_daily, master, start: date, end: date) -> pd.DataFrame:
 def _cp_spend_by_channel(ad_spend: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
     """기간 내 매체별 노출·클릭·광고비.
 
-    지표마다 출처를 따로 고른다. 네이버 브랜드검색이 대표적인 이유인데, 정액(보장형) 상품이라
-    API가 노출·클릭은 주지만 집행액은 안 준다(관리자 화면에도 '-'로 뜬다). 출처를 행 단위로
-    하나만 고르면 API 행이 선택되면서 손으로 넣은 광고비가 통째로 날아간다.
-    그래서 '값이 있는 것 중 우선순위가 높은 출처'를 지표별로 뽑는다.
+    (날짜 × 매체)마다 출처 하나를 행 단위로 채택한다(_resolve_spend_rows). 네이버 브랜드검색처럼
+    정액이라 API가 집행액을 안 주는 매체만 광고비를 정액 계약 쪽에서 가져온다(SPEND_COSTLESS_SOURCES).
     """
     cols = ["channel", "impressions", "clicks", "cost_incl_vat", "source"]
     daily = _spend_daily_resolved(ad_spend, start, end)
@@ -14248,17 +14602,48 @@ def _cp_spend_by_channel(ad_spend: pd.DataFrame, start: date, end: date) -> pd.D
 SPEND_SOURCE_PRIO = {"meta_api": 0, "google_ads_api": 0, "naver_api": 0, "kakao_api": 0,
                      "criteo_api": 0, "naver_gfa_api": 0, "kakao_msg": 0, "kakao_cash": 0,
                      "contract": 1, "manual": 2, "agency_weekly": 3, "budget_prorate": 4}
+# 매체 API가 **구조적으로 광고비를 안 주는** (매체, 출처) — 네이버 브랜드검색은 정액(보장형)이라 API가
+# 노출·클릭만 주고 집행액은 늘 0이다(관리자 화면도 '-'). 이 출처가 채택되면 노출·클릭은 그 행을 쓰고,
+# 광고비만 그다음 출처(정액 계약 일할 등)의 행에서 가져온다. 그 밖의 매체는 섞지 않는다.
+SPEND_COSTLESS_SOURCES = {("네이버 브랜드검색광고", "naver_api")}
+
+
+def _resolve_spend_rows(rows: list, channel: str) -> dict:
+    """같은 날·같은 매체의 출처별 행들 → 한 줄 (2026-12-16 리뷰 P1-6).
+
+    · **행 단위로 출처 하나를 채택**한다(지표마다 다른 출처를 섞지 않는다 — CTR·CPC가 어느 출처와도
+      안 맞는 합성 행이 생기던 문제).
+    · 우선순위: SPEND_SOURCE_PRIO(낮을수록 우선) → 같으면 출처 이름 순(예전 정렬과 같은 결과, 결정적).
+    · 확정 출처(우선순위가 가장 높은 행)의 **0원·음수(환불 조정)도 그대로 유효값**이다 — 꺼둔 날 API가
+      0원을 줬는데 하위 출처(예산 일할 등)의 양수가 이겨 광고비가 부풀던 문제.
+    · 예외: SPEND_COSTLESS_SOURCES(API가 광고비를 원래 안 주는 매체)만 광고비를 다음 출처에서 가져온다.
+    rows: [{"source", "impressions", "clicks", "cost_incl_vat"}, ...]"""
+    if not rows:
+        return {"impressions": 0.0, "clicks": 0.0, "cost_incl_vat": 0.0, "cost_source": ""}
+    order = sorted(rows, key=lambda r: (SPEND_SOURCE_PRIO.get(str(r.get("source")), 9), str(r.get("source"))))
+    top = order[0]
+    rec = {"impressions": float(top.get("impressions") or 0), "clicks": float(top.get("clicks") or 0),
+           "cost_incl_vat": float(top.get("cost_incl_vat") or 0), "cost_source": str(top.get("source") or "")}
+    if (channel, str(top.get("source"))) in SPEND_COSTLESS_SOURCES:
+        rest = [r for r in order[1:] if (channel, str(r.get("source"))) not in SPEND_COSTLESS_SOURCES]
+        if rest:
+            rec["cost_incl_vat"] = float(rest[0].get("cost_incl_vat") or 0)
+            rec["cost_source"] = str(rest[0].get("source") or "")
+        else:
+            rec["cost_source"] = ""         # 광고비를 주는 출처가 없다(0원 = 모름)
+    return rec
 
 
 @st.cache_data(ttl=600, show_spinner=False)
 def _spend_daily_resolved(ad_spend: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
-    """ad_spend_daily를 (날짜 × 매체) 한 줄로 확정한다 — 지표마다 '값이 있는 출처 중 우선순위가
-    가장 높은 것'을 **날짜별로** 고른다. (한 화면에서 두세 번 불려서 결과를 잠깐 기억해둔다)
+    """ad_spend_daily를 (날짜 × 매체) 한 줄로 확정한다 — **날짜별로** 출처를 고른다.
+    (한 화면에서 두세 번 불려서 결과를 잠깐 기억해둔다)
 
     예전엔 기간 전체를 출처별로 합친 뒤 하나를 골랐다. 그러면 메타 API가 8월 한 달만 있어도
     그게 이겨서 1~7월 예산 일할값이 통째로 버려졌고(1~8월 ROAS가 8배 부풀던 원인),
     브랜드검색은 API 행(정액이라 광고비 0)이 이겨서 계약 광고비가 0으로 나왔다.
     날짜별로 고르면 8월은 API, 1~7월은 예산 일할, 브검은 계약값이 각각 살아남는다.
+    한 날짜 안에서는 _resolve_spend_rows 규칙(행 단위 채택)을 따른다.
     """
     cols = ["report_date", "channel", "impressions", "clicks", "cost_incl_vat", "cost_source"]
     if ad_spend is None or ad_spend.empty or "report_date" not in ad_spend.columns:
@@ -14273,24 +14658,16 @@ def _spend_daily_resolved(ad_spend: pd.DataFrame, start: date, end: date) -> pd.
     for c in ("impressions", "clicks", "cost_incl_vat"):
         a[c] = (pd.to_numeric(a[c], errors="coerce").fillna(0.0) if c in a.columns else 0.0)
     a["source"] = a["source"].astype(str) if "source" in a.columns else ""
-    a["_p"] = a["source"].map(SPEND_SOURCE_PRIO).fillna(9)
     # 같은 날·같은 매체·같은 출처가 여러 줄이면(정액 계약이 겹치는 등) 먼저 더한다
-    a = a.groupby(["report_date", "channel", "source", "_p"], as_index=False).agg(
+    a = a.groupby(["report_date", "channel", "source"], as_index=False).agg(
         impressions=("impressions", "sum"), clicks=("clicks", "sum"),
         cost_incl_vat=("cost_incl_vat", "sum"))
-    a = a.sort_values(["report_date", "channel", "_p"])
 
     out = []
-    for (d, ch), sub in a.groupby(["report_date", "channel"], sort=False):
-        rec = {"report_date": d, "channel": ch, "cost_source": ""}
-        for col in ("impressions", "clicks", "cost_incl_vat"):
-            hit = sub[sub[col] > 0]
-            if hit.empty:
-                rec[col] = 0.0
-            else:
-                rec[col] = float(hit.iloc[0][col])
-                if col == "cost_incl_vat":
-                    rec["cost_source"] = str(hit.iloc[0]["source"])
+    for (d, ch), sub in a.groupby(["report_date", "channel"], sort=True):
+        rec = _resolve_spend_rows(sub[["source", "impressions", "clicks", "cost_incl_vat"]]
+                                  .to_dict(orient="records"), str(ch))
+        rec.update({"report_date": d, "channel": ch})
         out.append(rec)
     return pd.DataFrame(out, columns=cols)
 
@@ -14417,6 +14794,8 @@ def _budget_plan_box() -> dict:
 
 def _apply_budget_plan(budget: pd.DataFrame) -> bool:
     """BUDGET_PLAN_UPDATES와 예산 표가 다르면 그 달 줄을 저장한다. 바꿨으면 True."""
+    if _au_write_blocked():
+        return False
     done = _budget_plan_box()
     changed = False
     for (scope, yy, mm), plan in BUDGET_PLAN_UPDATES.items():
@@ -16329,7 +16708,12 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
                                  .lt("uploaded_at", _stamp).execute())
                         except Exception as _e:
                             st.warning(f"옛 계약 행 정리 실패 — 광고비가 겹칠 수 있습니다: {_e}")
-                    st.success(f"계약 {len(e)}건 → 일별 {n}행 저장했습니다.")
+                    if not n_ct or (not n and not daily.empty):
+                        st.error("계약 저장에 실패했습니다 — "
+                                 + str(_SAVE_ERRORS.get("ad_contract") or _SAVE_ERRORS.get("ad_spend_daily")
+                                       or "Supabase 저장 오류"))
+                    else:
+                        st.success(f"계약 {len(e)}건 → 일별 {n}행 저장했습니다.")
                     st.cache_data.clear()
 
         # ── 카카오톡 채널 메시지 ──
@@ -17221,9 +17605,15 @@ def force_resync_ad_spend(start: date, end: date):
             continue
         if df is None or df.empty:
             saved[label] = 0
+            _pb = _spend_fetch_problems(df)
+            if _pb:
+                errors[label] = " · ".join(_pb)
             continue
         saved[label] = save_table("ad_spend_daily", df,
                                   "report_date,channel,source", f"{label} API(재수집)")
+        _pb = _spend_fetch_problems(df, saved[label])
+        if _pb:
+            errors[label] = " · ".join(_pb)
     return saved, errors
 
 
@@ -21897,8 +22287,8 @@ def _gc_row_html(r, media, extra_cls="", img_url=None, show_img=False) -> str:
     onoff_chip = ""
     if _oo and _oo[0]:
         _oc = "on" if _oo[1] else "off"
-        onoff_chip = (f'<span class="gc-onoff {_oc}" title="{_oo[2]}">'
-                      f'{"●" if _oo[1] else "○"} {_oo[0]}</span>')
+        onoff_chip = (f'<span class="gc-onoff {_oc}" title="{_esc(_oo[2])}">'
+                      f'{"●" if _oo[1] else "○"} {_esc(_oo[0])}</span>')
     if _why:
         chip += (f'<div class="gc-why">'
                  f'{str(_why).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}</div>')
@@ -21910,11 +22300,13 @@ def _gc_row_html(r, media, extra_cls="", img_url=None, show_img=False) -> str:
         else:
             chip = ""
 
-    name = r["key"] if not isinstance(r, dict) else r.get("key", "")
+    name = _gc_safe_key_html(r["key"] if not isinstance(r, dict) else r.get("key", ""))
+    chip = chip.replace(f">{label}</span>", f">{_esc(label)}</span>", 1) if label else chip
     img_td = ""
+    _img_src = _safe_img_src(img_url) if img_url else ""
     if show_img:
-        if img_url:
-            img_td = (f'<td class="gc-img"><img src="{img_url}" loading="lazy" '
+        if _img_src:
+            img_td = (f'<td class="gc-img"><img src="{_img_src}" loading="lazy" '
                       f'decoding="async" width="132" height="132"></td>')
         elif "nosort" in extra_cls:
             img_td = '<td class="gc-img"></td>'
@@ -23925,8 +24317,15 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                         if _df is None or _df.empty:
                             st.write("   ⚠️ 받아온 행이 0개라 기존 데이터를 그대로 둡니다.")
                             continue
-                        delete_ga_rows_in_range(_tbl, start, end)
-                        _n = save_table(_tbl, _df, _key, "GA4 기간 재수집")
+                        _n, _perr = save_then_prune(_tbl, _df, _key, "GA4 기간 재수집",
+                                                    gte={"report_date": start}, lte={"report_date": end})
+                        if not _n:
+                            st.write(f"   ⚠️ {_perr}")
+                            _ok = False
+                            continue
+                        if _perr:
+                            st.write(f"   ⚠️ {_perr}")
+                            _ok = False
                         st.write(f"   ✅ {_n:,}행으로 교체")
                     _st4.update(label="다시 받기 완료" if _ok else "일부 실패",
                                 state="complete" if _ok else "error")
@@ -27407,7 +27806,8 @@ def render_operation_comment_page(
 #   DB에서 온 계정은 무조건 '읽기 전용'으로 취급한다(누가 DB를 고쳐도 마스터가 될 수 없게).
 # · 읽기 전용은 저장·동기화·업로드·편집 버튼을 전부 잠근다(아래 _au_install_ro). 새 버튼이 생겨도
 #   기본이 '잠금'이라, 읽기 전용에 열어둘 버튼만 _AU_RO_ALLOW_KEYS에 적는다.
-# · Secrets에 [auth]가 없으면 예전처럼 로그인 없이 열린다(설정 전에 다들 잠기는 걸 막으려고).
+# · Secrets에 [auth](master_id·master_password)가 없거나 오타면 **잠근다**(fail-closed, 2026-12-16 리뷰 P0-1).
+#   처음 설정할 때처럼 일부러 열어야 할 때만 Secrets [auth]에 allow_open = true 를 적는다.
 import hmac as _au_hmac
 import secrets as _au_secrets
 
@@ -27439,6 +27839,21 @@ def _auth_cfg():
         (mpw + "|" + str(_secrets_get("SUPABASE_KEY", ""))).encode()).hexdigest()
     return {"master_id": mid, "master_pw": mpw,
             "master_name": str(sec.get("master_name") or "마스터").strip(), "secret": secret}
+
+
+def _auth_allow_open() -> bool:
+    """Secrets [auth] allow_open = true 일 때만 로그인 없이 연다(명시적 플래그). 값은 코드에 두지 않는다."""
+    v = (_secrets_section("auth") or {}).get("allow_open")
+    if isinstance(v, bool):
+        return v
+    return str(v or "").strip().lower() in ("true", "1", "yes", "on")
+
+
+def _auth_gate_mode(cfg_ok: bool, allow_open: bool) -> str:
+    """'login'(로그인 받기) | 'open'(명시적으로 개방) | 'closed'(설정 없음 → 잠금). 단위 테스트용 순수 함수."""
+    if cfg_ok:
+        return "login"
+    return "open" if allow_open else "closed"
 
 
 def _au_role() -> str:
@@ -27690,9 +28105,18 @@ def _au_login_page(cfg):
 def _auth_gate() -> bool:
     """로그인돼 있으면 True. 아니면 로그인 화면을 그리고 False."""
     cfg = _auth_cfg()
-    if cfg is None:
+    _mode = _auth_gate_mode(cfg is not None, _auth_allow_open())
+    if _mode == "open":
         st.session_state["au_role"] = "open"
         return True
+    if _mode == "closed":
+        _au_clear_session()
+        st.error("🔒 로그인 설정이 없어 대시보드를 잠갔습니다.")
+        st.markdown(
+            "Streamlit **Settings → Secrets**의 `[auth]`에 `master_id`·`master_password`가 있는지(오타 포함) "
+            "확인해주세요. 처음 설정할 때처럼 잠시 로그인 없이 열어야 하면 `[auth]`에 "
+            "`allow_open = true`를 넣고, 설정이 끝나면 지워주세요.")
+        return False
     if _au_role() == "open":
         _au_clear_session()
     _au_flush_cookie_ops()
