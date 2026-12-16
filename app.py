@@ -24077,16 +24077,38 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             # 기준으로 살아 있는 것으로 본다. 같은 소재가 다른 캠페인(아우터)에 실적이 있으면 묶음
             # 출처가 매체 리포트로 잡혀 등록한 광고그룹(베스트·쇼핑관심타겟) 줄이 빠졌다(2026-11-12).
             _inv_set = set()
+            _inv_reg = {}        # 직접 등록한 소재 → 등록일(가장 최근)
             try:
                 if ad_creative is not None and not ad_creative.empty and "source" in ad_creative.columns:
                     _iv = ad_creative[ad_creative["source"].astype(str) == "creative_inventory"]
-                    for _ich, _icr, _icp, _iad in zip(_iv["channel"], _iv["creative"],
-                                                    _iv.get("campaign", pd.Series("", index=_iv.index)),
-                                                    _iv.get("adset", pd.Series("", index=_iv.index))):
-                        _inv_set.add((_gc_channel(_ich), _creative_image_key(str(_icr)),
-                                      _gc_tgt_norm(_icp), _gc_tgt_norm(_creative_adset_label(_iad))))
+                    for _ich, _icr, _icp, _iad, _idt in zip(
+                            _iv["channel"], _iv["creative"],
+                            _iv.get("campaign", pd.Series("", index=_iv.index)),
+                            _iv.get("adset", pd.Series("", index=_iv.index)),
+                            _iv.get("report_date", pd.Series("", index=_iv.index))):
+                        _ik0 = (_gc_channel(_ich), _creative_image_key(str(_icr)),
+                                _gc_tgt_norm(_icp), _gc_tgt_norm(_creative_adset_label(_iad)))
+                        _inv_set.add(_ik0)
+                        _inv_reg[_ik0] = max(_inv_reg.get(_ik0, ""), str(_idt or "")[:10])
             except Exception:
-                _inv_set = set()
+                _inv_set, _inv_reg = set(), {}
+
+            def _inv_off_by_live_list(_ikey, _zk, _zv, _zcb, _za0):
+                """라이브 소재 목록(GFA는 상태 API가 없어 담당자가 올린 목록)에 없는 직접 등록 소재 —
+                목록 날짜가 등록일 이후면 꺼진 것으로 본다(등록 뒤 목록에서 빠짐). 2026-12-16:
+                꺼진 베스트_MO 등록 소재가 매 기간 0줄로 계속 뜨던 문제."""
+                tab = _zk[0]
+                if not (_manual_status or {}).get(("__live__", tab)):
+                    return False
+                _ld = str((_manual_status or {}).get(("__live_date__", tab), "") or "")[:10]
+                _rg = _inv_reg.get(_ikey, "")
+                if _ld and _rg and _rg > _ld:
+                    return False          # 목록보다 나중에 등록 — 아직 목록에 없을 수 있다
+                _nm = str(_zv.get("name") or _zk[1]).split("__", 1)[0]
+                _ls = _gc_live_status(tab, {"target": _za0},
+                                      {"name": _nm, "campaigns": [_zcb] if _zcb else [], "_adset": _za0},
+                                      _manual_status)
+                return bool(_ls) and _ls[1] is False
             for _zk, _zv in media_map.items():
                 if _zk[0] not in ch_keep:
                     continue
@@ -24107,6 +24129,9 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     _zcb = _zc0.split(" · ")[0].strip()
                     _ikey = (_zk[0], _creative_image_key(str(_zv.get("name") or _zk[1]).split("__", 1)[0]),
                              _gc_tgt_norm(_zcb), _gc_tgt_norm(_za0))
+                    _is_inv = _ikey in _inv_set or str(_zv.get("src") or "") == "creative_inventory"
+                    if _is_inv and _inv_off_by_live_list(_ikey, _zk, _zv, _zcb, _za0):
+                        continue
                     if ((_ikey in _inv_set and _gc_inventory_live(_zk, _zv, _zc0, _za0, _status_map))
                             or _gc_zero_is_live(_zk, _zv, _zc0, _za0, _status_map)):
                         _zero_groups.append((_zk, _zv, _zc0, _za0))
