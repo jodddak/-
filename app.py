@@ -1953,10 +1953,18 @@ def save_then_prune(name: str, df: pd.DataFrame, on_conflict: str, source_file: 
     if df is None or df.empty:
         return 0, "새 데이터가 비어 있어 기존 행을 그대로 둡니다."
     _stamp = datetime.utcnow().isoformat()
+    _SAVE_ERRORS.pop(name, None)
+    # 키가 빈 행이 있으면 저장에서 빠진다 — 그 상태로 옛 행을 지우면 빠진 행의 옛 값까지 사라지므로
+    # 미리 세어두고, 하나라도 빠지면 정리(삭제)를 하지 않는다(2026-12-16 검수)
+    _keys = [c.strip() for c in on_conflict.split(",") if c.strip() in df.columns]
+    _null_keys = int(df[_keys].isna().any(axis=1).sum()) if _keys else 0
     n = save_table(name, df, on_conflict, source_file)
     if not n:
         return 0, ("저장 실패 — 기존 행은 그대로 둡니다: "
                    + str(_SAVE_ERRORS.get(name) or f"{TABLES.get(name, name)} 테이블 확인 필요"))
+    if _null_keys:
+        return n, (f"새 데이터 {n:,}행은 저장했지만 키가 빈 행 {_null_keys}개가 빠져, 옛 행은 지우지 않았습니다"
+                   f"(옛 값이 남아 숫자가 겹칠 수 있음) — 원본 파일·응답을 확인해주세요")
     eq, gte, lte = eq or {}, gte or {}, lte or {}
     client = get_supabase_client()
     try:
@@ -13321,6 +13329,11 @@ BG_SYNC_LABELS = {"ga_channel": "GA4 채널", "ad_spend": "매체 광고비", "a
 def _bg_start(key: str, fn, tables, min_gap: int = 1800) -> bool:
     """fn()을 백그라운드에서 한 번 돌린다. 이미 도는 중이거나 min_gap초 안에 시도했으면 건너뛴다."""
     import time as _t
+    # 뷰어(읽기 전용) 세션은 동기화를 **띄우지도 않는다**(2026-12-16 검수) — 화면을 열기만 해도 DB에
+    # 쓰던 문제. 마스터 세션·별도 스케줄러가 돌린다. (스레드 안의 저장은 역할 정보가 없어 막을 수 없으므로
+    # 시작 지점에서 막는다)
+    if _au_write_blocked():
+        return False
     box = _bg_box()
     with box["lock"]:
         j = box["jobs"].get(key)
@@ -14654,27 +14667,27 @@ def _cp_spend_by_channel(ad_spend: pd.DataFrame, start: date, end: date) -> pd.D
 SPEND_SOURCE_PRIO = {"meta_api": 0, "google_ads_api": 0, "naver_api": 0, "kakao_api": 0,
                      "criteo_api": 0, "naver_gfa_api": 0, "kakao_msg": 0, "kakao_cash": 0,
                      "contract": 1, "manual": 2, "agency_weekly": 3, "budget_prorate": 4}
-# **구조적으로 한쪽 지표만 주는** (매체, 출처) — 서로 경쟁하는 출처가 아니라 서로 다른 것을 재는 출처다.
-#  · 광고비를 원래 안 주는 출처: 네이버 브랜드검색 API(정액·보장형이라 노출·클릭만, 집행액은 늘 0),
-#    카카오톡 채널 메시지(발송→노출·클릭만, 발송 비용은 청구 안 됨)
-#  · 노출·클릭을 원래 안 주는 출처: 카카오 비즈월렛 캐시 사용(광고비만)
-# 이 경우에만 노출·클릭(한 행)과 광고비(한 행)를 각각 '그 지표를 주는 출처 중 가장 우선'에서 가져온다.
-# 그 밖의 매체는 행 하나를 통째로 채택한다(섞지 않는다).
+# **구조적으로 광고비를 안 주는** (매체, 출처) — 이 출처의 0원은 '집행 0'이 아니라 '모름'이다.
+#  · 네이버 브랜드검색 API: 정액(보장형)이라 노출·클릭만, 집행액은 늘 0(관리자 화면도 '-')
+#  · 카카오톡 채널 메시지: 발송→노출·클릭만, 발송 비용은 비즈월렛 캐시로 따로 잡힌다
+#  · 정액 계약 매체(맨즈탭·브랜드검색)의 매체 리포트(manual): 업로드 때 광고비를 0으로 지운다(이중 계상 방지)
 # 매체 이름은 표준 이름(_v4_canon_channel)으로 비교한다 — 저장된 이름이 '카카오'·'카카오톡 플친' 등으로 달라서.
-SPEND_COSTLESS_SOURCES = {("네이버 브랜드검색광고", "naver_api"), ("카카오톡 플친", "kakao_msg")}
-SPEND_DELIVERYLESS_SOURCES = {("카카오톡 플친", "kakao_cash")}
+SPEND_COSTLESS_SOURCES = ({("네이버 브랜드검색광고", "naver_api"), ("카카오톡 플친", "kakao_msg")}
+                          | {(c, "manual") for c in ("네이버 브랜드검색광고", "네이버 맨즈탭", "네이버 맨즈탭_외부몰")})
+# 매체 API 출처 — 이 행이 1순위면 노출·클릭 0도 '확정 0'으로 본다
+SPEND_API_SOURCES = {"meta_api", "google_ads_api", "naver_api", "kakao_api", "criteo_api", "naver_gfa_api"}
 
 
 def _resolve_spend_rows(rows: list, channel: str) -> dict:
     """같은 날·같은 매체의 출처별 행들 → 한 줄 (2026-12-16 리뷰 P1-6).
 
-    · **행 단위로 출처 하나를 채택**한다(지표마다 '값이 있는' 출처를 따로 골라 섞지 않는다 — CTR·CPC가
-      어느 출처와도 안 맞는 합성 행이 생기던 문제).
-    · 우선순위: SPEND_SOURCE_PRIO(낮을수록 우선) → 같으면 출처 이름 순(예전 정렬과 같은 결과, 결정적).
-    · 확정 출처(우선순위가 가장 높은 행)의 **0원·음수(환불 조정)도 그대로 유효값**이다 — 꺼둔 날 API가
-      0원을 줬는데 하위 출처(예산 일할 등)의 양수가 이겨 광고비가 부풀던 문제.
-    · 예외: 구조적으로 한쪽 지표만 주는 출처(SPEND_COSTLESS_SOURCES·SPEND_DELIVERYLESS_SOURCES)는
-      노출·클릭과 광고비를 각각 그 지표를 주는 출처 중 가장 우선인 **행**에서 가져온다.
+    · 우선순위: SPEND_SOURCE_PRIO(낮을수록 우선) → 같으면 출처 이름 순(결정적).
+    · **광고비**: 1순위 행의 값을 그대로 쓴다 — 0원·음수(환불 조정)도 유효값(하위 출처의 양수가 이겨
+      광고비가 부풀던 문제). 단 구조적으로 광고비를 안 주는 출처(SPEND_COSTLESS_SOURCES)는 건너뛴다.
+    · **노출·클릭**: 지표마다 따로 고르지 않고 **한 행에서 둘을 같이** 가져온다(CTR이 어느 출처와도
+      안 맞던 문제). 1순위가 매체 API면 그 행(0도 확정값). 아니면 노출·클릭이 있는 가장 우선 행 —
+      정액 계약·캐시처럼 광고비만 있는 행이 1순위일 때 리포트의 노출·클릭이 사라지지 않게
+      (맨즈탭·트렌드픽·플친, 2026-12-16 검수).
     rows: [{"source", "impressions", "clicks", "cost_incl_vat"}, ...]"""
     if not rows:
         return {"impressions": 0.0, "clicks": 0.0, "cost_incl_vat": 0.0, "cost_source": ""}
@@ -14683,10 +14696,14 @@ def _resolve_spend_rows(rows: list, channel: str) -> dict:
         channel = _v4_canon_channel(channel) or channel
     except Exception:
         pass
-    dlv = next((r for r in order if (channel, str(r.get("source"))) not in SPEND_DELIVERYLESS_SOURCES), None)
+    top = order[0]
+    if str(top.get("source")) in SPEND_API_SOURCES:
+        dlv = top
+    else:
+        dlv = next((r for r in order if float(r.get("impressions") or 0) or float(r.get("clicks") or 0)), top)
     cst = next((r for r in order if (channel, str(r.get("source"))) not in SPEND_COSTLESS_SOURCES), None)
-    return {"impressions": float((dlv or {}).get("impressions") or 0),
-            "clicks": float((dlv or {}).get("clicks") or 0),
+    return {"impressions": float(dlv.get("impressions") or 0),
+            "clicks": float(dlv.get("clicks") or 0),
             "cost_incl_vat": float((cst or {}).get("cost_incl_vat") or 0),
             "cost_source": str((cst or {}).get("source") or "")}
 
@@ -19353,7 +19370,7 @@ def _gc_comment(rows: pd.DataFrame, label: str, avg_roas: float) -> str:
     n_mid = len(judged) - n_good - n_bad
     if len(judged) == 1:
         one = judged.iloc[0]
-        return (f"{label}은 판단 가능한 소재가 <b>{one['_name']}</b> 1개뿐이라, "
+        return (f"{label}은 판단 가능한 소재가 <b>{_esc(one['_name'], quote=False)}</b> 1개뿐이라, "
                 "우수/부진 비교는 소재가 더 쌓이면 확인하겠습니다.")
     best = judged.loc[judged["_roas"].idxmax()]
     worst = judged.loc[judged["_roas"].idxmin()]
@@ -19369,13 +19386,13 @@ def _gc_comment(rows: pd.DataFrame, label: str, avg_roas: float) -> str:
                   f"판단 가능한 {len(judged)}개가 모두 ROAS {best['_roas']:,.0f}%로 같습니다.")
     elif n_good == 0:
         # 우수가 하나도 없는데 '가장 우수했고'라고 쓰면 읽는 사람이 오해한다.
-        detail = (f"그중 <b>{best['_name']}</b>가 ROAS {best['_roas']:,.0f}%로 가장 높지만 "
+        detail = (f"그중 <b>{_esc(best['_name'], quote=False)}</b>가 ROAS {best['_roas']:,.0f}%로 가장 높지만 "
                   f"목표 하단({OPS_KPI_ROAS_LOW:.0f}%)에는 못 미치고, "
-                  f"<b>{worst['_name']}</b>가 {worst['_roas']:,.0f}%로 가장 낮습니다.")
+                  f"<b>{_esc(worst['_name'], quote=False)}</b>가 {worst['_roas']:,.0f}%로 가장 낮습니다.")
     else:
-        detail = (f"<b>{best['_name']}</b>가 광고비 {best['_cost']:,.0f}원으로 "
+        detail = (f"<b>{_esc(best['_name'], quote=False)}</b>가 광고비 {best['_cost']:,.0f}원으로 "
                   f"ROAS {best['_roas']:,.0f}%를 기록해 가장 우수했고, "
-                  f"<b>{worst['_name']}</b>는 광고비 {worst['_cost']:,.0f}원 대비 "
+                  f"<b>{_esc(worst['_name'], quote=False)}</b>는 광고비 {worst['_cost']:,.0f}원 대비 "
                   f"ROAS {worst['_roas']:,.0f}%로 평균({avg_roas:,.0f}%) 대비 낮아 "
                   "가장 부진했습니다.")
     lines = [head, detail]
@@ -25607,7 +25624,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 if not _combo:
                     export_notes[label] = _lines
                 cmt = ('<div class="gc-cmt">'
-                       + "".join(f"<div>{i}. {t}</div>" for i, t in enumerate(_lines, 1))
+                       # 문장에 소재명(대행사 파일·매체 API·UTM에서 온 외부 값)이 들어가므로 이스케이프
+                       + "".join(f"<div>{i}. {_esc(t, quote=False)}</div>" for i, t in enumerate(_lines, 1))
                        + "</div>")
                 if _nu_list:
                     import html as _h
@@ -27675,7 +27693,7 @@ def _ops_channel_bucket_lines(df: pd.DataFrame, roas_col: str) -> list:
         under = judged[judged["구분"] == "목표 미달"]
 
         def _names_with_roas(sub):
-            return ", ".join(f"{r.channel}({getattr(r, roas_col):,.0f}%)" for r in sub.itertuples())
+            return ", ".join(f"{_esc(r.channel, quote=False)}({getattr(r, roas_col):,.0f}%)" for r in sub.itertuples())
 
         if not over.empty:
             lines.append(
@@ -27835,7 +27853,7 @@ def render_operation_comment_page(
                 st.markdown(f"직전 저장({prev_snap_date}) 대비 이번({cur_snap_date}) 소재 수치는 {creative_mover}")
 
         if not good.empty:
-            top_good = ", ".join(f"{r.creative}({r.roas:,.0f}%)" for r in good.head(3).itertuples())
+            top_good = ", ".join(f"{_esc(r.creative, quote=False)}({r.roas:,.0f}%)" for r in good.head(3).itertuples())
             st.markdown(
                 f"**효율 우수 소재 ({len(good)}개)**: 계정 평균 대비 1.2배 이상 — 상위로는 {top_good} 등입니다. "
                 + _ops_next_action("이번 주 중 예산을 증액하거나 동일 소재를 타 캠페인/타겟팅으로 확장 적용해보는 것을 권장합니다."),
@@ -27846,7 +27864,7 @@ def render_operation_comment_page(
                 use_container_width=True, hide_index=True,
             )
         if not bad.empty:
-            worst_bad = ", ".join(f"{r.creative}({r.roas:,.0f}%)" for r in bad.head(3).itertuples())
+            worst_bad = ", ".join(f"{_esc(r.creative, quote=False)}({r.roas:,.0f}%)" for r in bad.head(3).itertuples())
             st.markdown(
                 f"**효율 부진 소재 ({len(bad)}개)**: 계정 평균 대비 0.7배 이하 — 하위로는 {worst_bad} 등입니다. "
                 "다만 막 시작한 소재는 학습 기간(3~7일)을 감안해 성급히 끄지 않는 것을 권장합니다. "
