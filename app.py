@@ -11501,7 +11501,11 @@ def fetch_naver_gfa_spend(start: date, end: date) -> pd.DataFrame:
     """
     cfg = _secrets_section("naver_gfa")
     if not cfg or not cfg.get("ad_account_no"):
-        return pd.DataFrame()
+        # 연동 정보가 없으면 조용히 '0행'으로 끝나 성공처럼 보였다 — 이유를 남긴다(2026-12-16)
+        _e = pd.DataFrame()
+        _e.attrs["not_configured"] = ("GFA API 연동 정보(Secrets [naver_gfa] ad_account_no)가 없어 받지 않았습니다 "
+                                      "— GFA 광고비는 매체 리포트 업로드·직접 입력 값을 씁니다")
+        return _e
     import requests
 
     token = _gfa_access_token(cfg)
@@ -11567,7 +11571,10 @@ def fetch_naver_gfa_spend(start: date, end: date) -> pd.DataFrame:
         )
 
     if not rows:
-        return pd.DataFrame()
+        _e = pd.DataFrame()
+        _e.attrs["empty_reason"] = (f"GFA API가 {start}~{end} 기간에 광고비 행을 하나도 주지 않았습니다"
+                                    + (f"(관리계정 {used})" if used else "") + " — 계정·권한 확인 필요")
+        return _e
     out = pd.DataFrame(rows)
     out["report_date"] = pd.to_datetime(out["report_date"], errors="coerce").dt.date
     out = out.dropna(subset=["report_date"])
@@ -13803,7 +13810,7 @@ def _auto_resync_early_spend() -> str:
         return f"광고비 재동기화 건너뜀 — {str(_e)[:120]}"
 
 
-def _spend_fetch_problems(df, n_saved=None) -> list:
+def _spend_fetch_problems(df, n_saved=None, include_info: bool = False) -> list:
     """광고비 응답·저장의 '부분 실패'를 글로 모은다(2026-12-16 리뷰 P1-8). 빈 리스트면 완전 성공.
     · failed_channels: 메타처럼 계정별로 받다가 일부 계정만 실패
     · partial_error : 기간 중간에 끊겨 앞 날짜까지만 받음(fetched_until)
@@ -13815,6 +13822,10 @@ def _spend_fetch_problems(df, n_saved=None) -> list:
     if attrs.get("partial_error"):
         _u = attrs.get("fetched_until")
         out.append((f"{_u}까지만 받음 — " if _u else "중간에 끊김 — ") + str(attrs["partial_error"])[:160])
+    if include_info and attrs.get("not_configured"):      # 연동 안 한 매체 — 수동 재수집 때만 알린다
+        out.append(str(attrs["not_configured"]))
+    if attrs.get("empty_reason"):
+        out.append(str(attrs["empty_reason"]))
     if n_saved is not None and df is not None and not df.empty and not n_saved:
         out.append("받은 데이터 저장 실패 — " + str(_SAVE_ERRORS.get("ad_spend_daily") or "Supabase 저장 오류")[:160])
     return out
@@ -17651,7 +17662,7 @@ def force_resync_ad_spend(start: date, end: date):
             continue
         if df is None or df.empty:
             saved[label] = 0
-            _pb = _spend_fetch_problems(df)
+            _pb = _spend_fetch_problems(df, include_info=True)
             if _pb:
                 errors[label] = " · ".join(_pb)
             continue
@@ -17867,10 +17878,74 @@ BT_SEED = [
 ]
 
 
+# 월별 예산·충전 표(budget_topup)에 그 달 줄이 하나도 없을 때 넣을 값 — 담당자 시트 기준(VAT+).
+# 줄 구성(매체·소진 연결·순서)은 직전 달 줄을 그대로 따른다. 잔액 기준(base)은 시트로 알 수 없는
+# 줄(이월·마크업이 섞이는 검색광고·메타·구글 등)은 비워둔다 → 화면에서 '잔액 기준' 칸에 넣으면 계산된다.
+BT_MONTH_PLAN = {
+    (2026, 12): {   # '12월 예산 소진 현황' 시트(2026-12-15 담당자)
+        "budget": {"네이버 검색광고": 880_000, "네이버 브검": 0, "네이버 GFA": 13_200_000,
+                   "카카오톡 플친": 6_600_000, "메타": 15_410_000, "구글": 0, "크리테오": 5_500_000,
+                   "애드부스트": 5_500_000, "카카오모먼트": 5_500_000, "법인카드정산": 100_000,
+                   "직입점 (네이버 쇼핑검색)": 4_400_000, "직입점 (네이버 GFA)": 4_400_000},
+        "base_is_budget": {"네이버 GFA", "카카오톡 플친", "크리테오", "애드부스트", "카카오모먼트",
+                           "직입점 (네이버 쇼핑검색)", "직입점 (네이버 GFA)"},
+        "note": {"직입점 (네이버 쇼핑검색)": "시트 메모: 12/1 5,500,000원",
+                 "직입점 (네이버 GFA)": "시트 메모: 12/1 5,500,000원",
+                 "네이버 검색광고": "잔액 기준(이월+충전) 확인 필요", "메타": "잔액 기준(마크업 제외 광고비) 확인 필요",
+                 "구글": "시트 12월 예산 없음 · 잔액 8,051,042원 표시(11월 기준) — 잔액 기준 확인 필요"},
+    },
+}
+
+
+@st.cache_resource
+def _bt_plan_box() -> dict:
+    return {}
+
+
+def _bt_apply_month_plan(bt: pd.DataFrame) -> bool:
+    """BT_MONTH_PLAN의 달에 저장된 줄이 하나도 없으면 직전 달 줄 구성으로 만들어 저장한다(한 번). 저장했으면 True."""
+    if bt is None or bt.empty or _au_write_blocked():
+        return False
+    done = _bt_plan_box()
+    changed = False
+    b = bt.copy()
+    b["year"] = pd.to_numeric(b["year"], errors="coerce")
+    b["month"] = pd.to_numeric(b["month"], errors="coerce")
+    for (yy, mm), plan in BT_MONTH_PLAN.items():
+        if done.get((yy, mm)) or not b[(b["year"] == yy) & (b["month"] == mm)].empty:
+            done[(yy, mm)] = True
+            continue
+        prev = b[(b["year"] * 12 + b["month"]) < (yy * 12 + mm)]
+        if prev.empty:
+            continue
+        _ym = (prev["year"] * 12 + prev["month"]).max()
+        tmpl = prev[(prev["year"] * 12 + prev["month"]) == _ym]
+        rows = []
+        for _, r in tmpl.iterrows():
+            lbl = str(r["label"])
+            bud = float(plan["budget"].get(lbl, 0))
+            rows.append({"scope": r["scope"], "label": lbl, "year": yy, "month": mm,
+                         "spend_channel": str(r.get("spend_channel") or ""),
+                         "sort_order": r.get("sort_order"), "budget": bud, "charge1": 0, "charge2": 0,
+                         "base": bud if lbl in plan["base_is_budget"] else None,
+                         "note": plan["note"].get(lbl, ""), "updated_at": str(kst_today())})
+        if rows and save_table("budget_topup", pd.DataFrame(rows), "scope,label,year,month", "budget_plan"):
+            done[(yy, mm)] = True
+            changed = True
+    return changed
+
+
 def _bt_frame() -> tuple:
     """budget_topup을 읽고, 못 읽으면(표가 비었거나 권한 없음) 엑셀 기본값을 쓴다. (표, 저장소에서 읽었나)"""
     bt = load_table("budget_topup")
     if bt is not None and not bt.empty and set(BT_COLS) <= set(bt.columns):
+        try:
+            if _bt_apply_month_plan(bt):
+                _lt_memo().pop("budget_topup", None)
+                _load_table_raw.clear()
+                bt = load_table("budget_topup")
+        except Exception:
+            pass
         return bt.copy(), True
     return pd.DataFrame(BT_SEED, columns=BT_COLS), False
 
