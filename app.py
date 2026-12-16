@@ -1292,14 +1292,28 @@ def map_channel_group(channel_name: str) -> str:
 # 설정이 없으면 로컬 세션 메모리로 동작 (테스트용, 새로고침 시 초기화됨)
 # ──────────────────────────────────────────────────────────────
 @st.cache_resource
-def _supabase_raw_client():
+def _supabase_raw_client_for(_url: str, _key: str, fp: str):
+    """fp(키 지문)가 바뀌면 새 연결을 만든다 — Secrets에서 키를 바꿨는데 옛 키 연결이 계속 남아
+    RLS에 막히던 문제(2026-12-16). _url·_key는 캐시 키에 안 들어가고(밑줄), fp만 들어간다."""
     try:
         from supabase import create_client
 
-        return create_client(str(st.secrets["SUPABASE_URL"]).strip().rstrip("/"),
-                             str(st.secrets["SUPABASE_KEY"]).strip())
+        return create_client(_url, _key)
     except Exception:
         return None
+
+
+def _supabase_raw_client():
+    try:
+        url = str(st.secrets["SUPABASE_URL"]).strip().rstrip("/")
+        key = str(st.secrets["SUPABASE_KEY"]).strip()
+    except Exception:
+        return None
+    fp = hashlib.sha256((url + "|" + key).encode()).hexdigest()[:16]
+    return _supabase_raw_client_for(url, key, fp)
+
+
+_supabase_raw_client.clear = lambda: _supabase_raw_client_for.clear()
 
 
 def _supabase_key_kind() -> tuple:
