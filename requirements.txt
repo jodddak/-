@@ -1,11 +1,16 @@
-streamlit>=1.38
-pandas>=2.2
-numpy>=1.26
-openpyxl>=3.1
-xlrd>=2.0.1
-plotly>=5.22
-supabase>=2.7
-python-dateutil>=2.9
-google-analytics-data
-google-auth
-requests
+# 배포 재현성(2026-12-16 리뷰 P2-22) — 지금 Streamlit Cloud에 깔려 동작 확인된 버전으로 고정.
+# 올릴 때는 한 번에 하나씩 올리고 대시보드를 확인한다. (파이썬은 Cloud 앱 설정에서 3.14 사용 중)
+streamlit==1.68.0
+pandas==3.1.2
+numpy==2.5.5
+openpyxl==3.1.5
+xlrd==2.0.2
+plotly==7.2.0
+supabase==2.34.2
+postgrest==2.34.2
+python-dateutil==4.0.0
+google-analytics-data==0.23.3
+google-auth==2.63.7
+requests==2.34.2
+# Pillow는 streamlit을 따라 깔리던 것을 app.py가 직접 쓴다(from PIL import Image) — 명시
+pillow==13.0.0
