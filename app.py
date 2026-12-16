@@ -1302,6 +1302,33 @@ def _supabase_raw_client():
         return None
 
 
+def _supabase_key_kind() -> tuple:
+    """SUPABASE_KEY가 어떤 종류인지만 알려준다(값은 절대 내보내지 않음) — 리뷰 P0-4 점검용.
+    sb_secret_/sb_publishable_ 접두어, 레거시 JWT면 payload의 role만 읽는다."""
+    try:
+        k = str(st.secrets["SUPABASE_KEY"]).strip()
+    except Exception:
+        return "없음", "Secrets에 SUPABASE_KEY가 없습니다"
+    if k.startswith("sb_secret_"):
+        return "secret 키", "관리자용 — RLS를 우회합니다. 서버(Streamlit Secrets)에만 있어야 합니다"
+    if k.startswith("sb_publishable_"):
+        return "publishable 키", "공개용 — 테이블마다 RLS 정책이 있어야 안전합니다"
+    if k.startswith("eyJ") and k.count(".") == 2:
+        try:
+            import base64 as _b64
+            _p = k.split(".")[1]
+            _p += "=" * (-len(_p) % 4)
+            role = str(json.loads(_b64.urlsafe_b64decode(_p.encode())).get("role") or "")
+        except Exception:
+            role = ""
+        if role == "service_role":
+            return "레거시 service_role 키", "관리자용 — RLS를 우회합니다. 2027년 초 종료 예정이라 secret 키로 바꿔야 합니다"
+        if role == "anon":
+            return "레거시 anon 키", "공개용 — 테이블마다 RLS 정책이 있어야 안전합니다. 2027년 초 종료 예정"
+        return "레거시 키(역할 미확인)", "Legacy 탭의 anon·service_role과 비교가 필요합니다"
+    return "알 수 없는 형식", "Supabase API Keys 화면과 비교가 필요합니다"
+
+
 def get_supabase_client():
     """연결은 한 번 만들어 같이 쓰고(cache_resource), **호출할 때마다** 역할을 본다.
     뷰어(읽기 전용) 세션이면 쓰기만 막은 클라이언트를 준다(2026-12-16 리뷰 P0-3). 백그라운드
@@ -28331,6 +28358,9 @@ def render_account_page():
         st.code('[auth]\nmaster_id = "마스터 아이디(이메일)"\nmaster_password = "마스터 비밀번호"\n'
                 'master_name = "이름"', language="toml")
         return
+    if _au_role() == "master":
+        _kk, _kn = _supabase_key_kind()
+        st.caption(f"🔑 Supabase 연결 키 종류: **{_kk}** — {_kn} (키 값은 표시하지 않습니다)")
     st.markdown(f"""<style>
     div[data-testid="stFormSubmitButton"] button {{ background:{THEME_COLORS["primary"]} !important;
         border:none !important; border-radius:10px !important; }}
