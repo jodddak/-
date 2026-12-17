@@ -2050,6 +2050,62 @@ def _dedupe_for_upsert(df: pd.DataFrame, key_cols: list) -> tuple:
 _SAVE_ERRORS = {}      # 표별 마지막 저장 오류(백그라운드 동기화에선 사이드바 메시지가 안 보여서 따로 둔다)
 
 
+# ── 저장 경고를 다시 그린 뒤에도 남기기(v3 검수 잔여) ───────────────────────────────
+# 업로드 저장은 끝나자마자 st.rerun()으로 화면을 다시 그린다 — 그 사이 사이드바에 띄운 경고
+# (키 빈 행 제외·옛 행 정리 실패 등)가 화면에 머물 틈 없이 사라졌다. 이번 실행에서 띄운 저장 경고를
+# 모아뒀다가, rerun 직전에 _rerun_keeping_notes가 세션에 옮겨 다음 화면 사이드바에 한 번 더 보인다.
+_NOTE_LOCAL = __import__("threading").local()
+
+
+def _sidebar_note(msg, kind: str = "warning") -> None:
+    """저장 경로의 사이드바 경고. 지금 보이고, 곧이어 rerun하면 다음 화면에도 남는다."""
+    try:
+        getattr(st.sidebar, kind)(msg)
+    except Exception:
+        pass
+    if not _in_st_run():          # 백그라운드 동기화 스레드 — 넘길 화면이 없다
+        return
+    try:
+        lst = getattr(_NOTE_LOCAL, "notes", None)
+        if lst is None:
+            lst = []
+            _NOTE_LOCAL.notes = lst
+        lst.append((kind, str(msg)))
+    except Exception:
+        pass
+
+
+def _notes_reset() -> None:
+    _NOTE_LOCAL.notes = []
+
+
+def _rerun_keeping_notes(success: str = None) -> None:
+    """업로드 저장 뒤 st.rerun() 대신 부른다 — 완료 문구와 이번 실행의 저장 경고를 다음 화면에 넘긴다."""
+    notes = list(getattr(_NOTE_LOCAL, "notes", None) or [])
+    if success:
+        notes.insert(0, ("success", str(success)))
+    if notes:
+        try:
+            st.session_state["_flash_notes"] = notes
+        except Exception:
+            pass
+    _notes_reset()
+    st.rerun()
+
+
+def _flash_render() -> None:
+    """앞 실행이 넘긴 저장 완료·경고를 사이드바에 한 번 보인다."""
+    try:
+        notes = st.session_state.pop("_flash_notes", None) or []
+    except Exception:
+        notes = []
+    for kind, m in notes:
+        try:
+            getattr(st.sidebar, kind if kind in ("success", "warning", "error", "info") else "warning")(m)
+        except Exception:
+            pass
+
+
 def save_table(name: str, df: pd.DataFrame, on_conflict: str, source_file: str):
     _lt_memo().pop(name, None)
     _lt_memo().pop("__acd_latest", None)
@@ -2130,10 +2186,7 @@ def _save_table_impl(name: str, df: pd.DataFrame, on_conflict: str, source_file:
         _SAVE_ERRORS[name] = (f"업로드 파일 '{source_file}'의 {len(df):,}행이 상한({MAX_UPLOAD_ROWS:,}행)을 넘어 "
                               f"저장하지 않았습니다 — 파일 종류가 맞는지 확인해주세요")
         logger.warning("save_table %s 거부: %s", name, _SAVE_ERRORS[name])
-        try:
-            st.sidebar.error(f"'{TABLES.get(name, name)}': {_SAVE_ERRORS[name]}")
-        except Exception:
-            pass
+        _sidebar_note(f"'{TABLES.get(name, name)}': {_SAVE_ERRORS[name]}", "error")
         return 0
     df = df.copy()
     # 같은 업로드 안에 동일 키(예: creative_performance라면 같은 날짜+매체+소재명) 행이 중복되면
@@ -2149,10 +2202,7 @@ def _save_table_impl(name: str, df: pd.DataFrame, on_conflict: str, source_file:
         # 키가 빈(None/NaN) 행은 upsert할 수 없다 — 조용히 버리지 않고 알린다(리뷰 P1-9)
         _SAVE_ERRORS[name] = (f"키({', '.join(key_cols)})가 비어 저장하지 못한 행 {_dd['null_key_rows']}개 "
                               f"— 원본 파일·응답을 확인해주세요")
-        try:
-            st.sidebar.warning(f"'{TABLES.get(name, name)}': {_SAVE_ERRORS[name]}")
-        except Exception:
-            pass
+        _sidebar_note(f"'{TABLES.get(name, name)}': {_SAVE_ERRORS[name]}")
     if df.empty:
         return 0
     df["source_file"] = source_file
@@ -2214,11 +2264,8 @@ def _save_table_impl(name: str, df: pd.DataFrame, on_conflict: str, source_file:
         _part = (f" — {len(records):,}행 중 {_done:,}행만 들어가고 멈춤(일부 저장)" if _done else "")
         _SAVE_ERRORS[name] = (str(e)[:400] + _part)
         logger.exception("save_table %s 실패%s (source=%s)", name, _part, source_file)
-        try:
-            st.sidebar.error(f"'{TABLES.get(name, name)}' 저장 실패{_part} — Supabase에 해당 테이블이 있는지 "
-                             f"확인해주세요. ({e})")
-        except Exception:
-            pass
+        _sidebar_note(f"'{TABLES.get(name, name)}' 저장 실패{_part} — Supabase에 해당 테이블이 있는지 "
+                      f"확인해주세요. ({e})", "error")
         return 0
     if not _dd.get("null_key_rows"):
         _SAVE_ERRORS.pop(name, None)
@@ -5971,7 +6018,7 @@ def save_uploaded_file(f, kind: str) -> str:
                                   "as_of_date,channel,audience_type", name, eq={"as_of_date": as_of})
         for _e in (_e7, _e8):
             if _e and not _e.startswith("새 데이터가 비어"):
-                st.sidebar.warning(_e)
+                _sidebar_note(_e)
         save_table("agency_notes", result.get("agency_notes", pd.DataFrame()),
                    "as_of_date", name)
         return f"기준일 {as_of} · 소재 {n7}건 · 타겟팅 {n8}건"
@@ -6099,6 +6146,7 @@ def render_sidebar_brand():
 def render_upload_panel():
     render_sidebar_brand()
     st.sidebar.header("⚙️ 데이터 관리")
+    _flash_render()       # 앞 실행(저장 직후 rerun)이 넘긴 완료·경고 문구
     client = get_supabase_client()
     st.sidebar.caption(f"저장소: {'Supabase (Postgres)' if client else '로컬 세션 (테스트용, 새로고침 시 초기화)'}")
 
@@ -6191,12 +6239,13 @@ def render_upload_panel():
                     fail.append(f"{nm} — 오류: {str(e)[:120]}")
             prog.empty()
             st.cache_data.clear()
+            _ok_msg = ("저장 완료 " + f"{len(ok)}개\n\n" + "\n\n".join(f"· {m}" for m in ok)) if ok else None
             if ok:
-                st.sidebar.success("저장 완료 " + f"{len(ok)}개\n\n" + "\n\n".join(f"· {m}" for m in ok))
+                st.sidebar.success(_ok_msg)
             for m in fail:
                 st.sidebar.error("· " + m)
             if ok and not fail:
-                st.rerun()
+                _rerun_keeping_notes(_ok_msg)   # 저장 경고(키 빈 행·옛 행 정리 실패 등)를 다음 화면에도 남긴다
         st.sidebar.markdown("---")
         wk = load_table("weekly_overview")
         st.sidebar.metric("누적 주간 데이터", f"{len(wk):,} 주")
@@ -6258,8 +6307,7 @@ def render_upload_panel():
                 n = save_table("ad_spend_daily", kc,
                                "report_date,channel,source", kcash_file.name)
                 st.cache_data.clear()
-                st.sidebar.success(f"저장 완료! {n}행")
-                st.rerun()
+                _rerun_keeping_notes(f"저장 완료! {n}행")
 
     if kko_file is not None:
         with st.sidebar.status("카카오 메시지 파일 분석 중...", expanded=True) as status:
@@ -6282,8 +6330,7 @@ def render_upload_panel():
                 n2 = save_table("ad_spend_daily", daily,
                                 "report_date,channel,source", kko_file.name)
                 st.cache_data.clear()
-                st.sidebar.success(f"저장 완료! 메시지 {n}행 · 일별 지표 {n2}행")
-                st.rerun()
+                _rerun_keeping_notes(f"저장 완료! 메시지 {n}행 · 일별 지표 {n2}행")
 
     if file is not None:
         # 스냅샷(타겟팅별·소재별)에 찍을 기준일. 파일명에서 뽑고, 없으면 오늘로 둔다.
@@ -6374,17 +6421,16 @@ def render_upload_panel():
             )
             for _e in (_e7, _e8):
                 if _e and not _e.startswith("새 데이터가 비어"):
-                    st.sidebar.warning(_e)
+                    _sidebar_note(_e)
             n9 = save_table(
                 "agency_notes", result.get("agency_notes", pd.DataFrame()),
                 "as_of_date", file.name,
             )
             st.cache_data.clear()
-            st.sidebar.success(
+            _rerun_keeping_notes(
                 f"저장 완료! 주간 {n1} · 월별 {n2} · 일자별 {n6} · 매체(월) {n3} · 매체(주간) {n3w} · 매체(당월) {n4} · "
                 f"GA {n5}건 · 소재 {n7}건 · 퍼널(신규/리타겟) {n8}건 · 운영 메모 {n9}건"
             )
-            st.rerun()
 
     if ga_file is not None:
         with st.sidebar.status("파일 분석 중...", expanded=True) as status2:
@@ -6447,8 +6493,7 @@ def render_upload_panel():
                 )
                 saved_msgs.append(f"GA 매체별 유입 경로 {n_ga_channel}행")
             st.cache_data.clear()
-            st.sidebar.success("저장 완료! " + (" · ".join(saved_msgs) if saved_msgs else "저장할 데이터가 없습니다."))
-            st.rerun()
+            _rerun_keeping_notes("저장 완료! " + (" · ".join(saved_msgs) if saved_msgs else "저장할 데이터가 없습니다."))
 
     if budget_file is not None:
         with st.sidebar.status("파일 분석 중...", expanded=True) as status3:
@@ -6484,8 +6529,7 @@ def render_upload_panel():
             else:
                 n_budget = save_table("channel_budget", budget_df, "scope,channel,year,month", budget_file.name)
                 st.cache_data.clear()
-                st.sidebar.success(f"저장 완료! 예산 {n_budget}행")
-                st.rerun()
+                _rerun_keeping_notes(f"저장 완료! 예산 {n_budget}행")
 
     if mix_file is not None:
         with st.sidebar.status("파일 분석 중...", expanded=True) as status4:
@@ -6507,8 +6551,7 @@ def render_upload_panel():
             else:
                 n_mix = save_table("channel_mix_budget", mix_df, "channel,year,month", mix_file.name)
                 st.cache_data.clear()
-                st.sidebar.success(f"저장 완료! 채널 믹스 {n_mix}행")
-                st.rerun()
+                _rerun_keeping_notes(f"저장 완료! 채널 믹스 {n_mix}행")
 
     if mr_file is not None:
         st.sidebar.caption(
@@ -6603,8 +6646,7 @@ def render_upload_panel():
                     except Exception as e:
                         _msg += f"\n\n⚠️ 소재별 저장 실패: {str(e)[:150]}"
                 st.cache_data.clear()
-                st.sidebar.success(_msg)
-                st.rerun()
+                _rerun_keeping_notes(_msg)
 
     st.sidebar.markdown("---")
     wk = load_table("weekly_overview")
@@ -12284,10 +12326,13 @@ def _purge_stale_creative(df: pd.DataFrame, stamp: str):
              .gte("report_date", str(_d.min())).lte("report_date", str(_d.max()))
              .lt("uploaded_at", stamp).execute())
     except Exception as e:
-        try:
-            st.sidebar.warning(f"소재 옛 행 정리 실패(숫자가 겹칠 수 있음): {str(e)[:160]}")
-        except Exception:
-            pass
+        # 삼키지 않고 저장 경고로 올린다 — sync_ad_creative가 이 매체를 '일부 실패'로 기록하고
+        # (sync_log에 성공으로 안 남음), 업로드 화면은 다시 그린 뒤에도 경고를 보인다(v3 검수 잔여).
+        msg = f"소재 실적은 저장했지만 옛 행 정리에 실패했습니다(숫자가 겹칠 수 있음): {str(e)[:160]}"
+        _prev = _SAVE_WARNINGS.get("ad_creative_daily")
+        _SAVE_WARNINGS["ad_creative_daily"] = (f"{_prev} · {msg}" if _prev else msg)
+        logger.warning("save_ad_creative: %s", msg)
+        _sidebar_note(msg)
 
 
 def _save_creative_prune_skipped(n: int, null_rows: int) -> None:
@@ -12296,10 +12341,7 @@ def _save_creative_prune_skipped(n: int, null_rows: int) -> None:
            f"(옛 값이 남아 숫자가 겹칠 수 있음) — 원본 파일·응답을 확인해주세요")
     _SAVE_WARNINGS["ad_creative_daily"] = msg
     logger.warning("save_ad_creative: %s", msg)
-    try:
-        st.sidebar.warning(msg)
-    except Exception:
-        pass
+    _sidebar_note(msg)
 
 
 def save_ad_creative(df: pd.DataFrame, source_file: str) -> int:
@@ -12348,10 +12390,12 @@ def save_ad_creative(df: pd.DataFrame, source_file: str) -> int:
                                  .gte("report_date", str(_d.min()))
                                  .lte("report_date", str(_d.max())).execute())
                     except Exception as _e:
-                        _SAVE_WARNINGS["ad_creative_daily"] = (
-                            f"새 소재 실적 {n:,}행은 저장했지만 예전 합친 줄(adset='') 정리에 실패했습니다"
-                            f"(같은 날 실적이 겹칠 수 있음): {str(_e)[:120]}")
+                        _m2 = (f"새 소재 실적 {n:,}행은 저장했지만 예전 합친 줄(adset='') 정리에 실패했습니다"
+                               f"(같은 날 실적이 겹칠 수 있음): {str(_e)[:120]}")
+                        _prev = _SAVE_WARNINGS.get("ad_creative_daily")   # 옛 행 정리 실패와 같이 남긴다
+                        _SAVE_WARNINGS["ad_creative_daily"] = (f"{_prev} · {_m2}" if _prev else _m2)
                         logger.exception("save_ad_creative adset='' 정리 실패")
+                        _sidebar_note(_m2)
                 return n
             # 저장 실패 한 번으로 세션 내내 옛 방식으로 바꾸지 않는다 — 열이 정말 없을 때만.
             if "adset" in _cols:
@@ -12385,6 +12429,9 @@ def save_ad_creative(df: pd.DataFrame, source_file: str) -> int:
                    AD_CREATIVE_KEY, source_file)
     if n:
         st.session_state["ad_creative_no_campaign"] = True
+        if _nk0:
+            # campaign 없이 다시 저장해 성공해도 키 빈 행이 빠진 건 그대로다 — 경고를 남긴다(v3 검수 잔여)
+            _save_creative_prune_skipped(n, _nk0)
     return n
 
 
@@ -29348,6 +29395,7 @@ def _perf_show():
 def main():
     _PERF.clear(); _perf("시작")
     _lt_memo_reset()   # 실행마다 표를 새로 한 번씩만 읽는다
+    _notes_reset()     # 이번 실행의 저장 경고 모음(rerun 뒤에 넘길 것)
     if not _auth_gate():   # 로그인 전이면 로그인 화면만 보여준다
         return
     _inject_ui_zoom()

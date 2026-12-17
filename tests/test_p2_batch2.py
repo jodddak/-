@@ -400,3 +400,92 @@ class P13VatLabels(unittest.TestCase):
         self.assertIn(app.KOR_COLS["cpc"], app.CREATIVE_SORT_COLS)
         self.assertIn(app.KOR_COLS["roas"], app.CREATIVE_SORT_COLS)
         self.assertNotIn("ROAS(%)", app.CREATIVE_SORT_COLS)
+
+
+# ── v3 검수 잔여 3건 ────────────────────────────────────────────────
+class _DelFail:
+    """delete()…execute()에서 실패하는 가짜 Supabase 클라이언트."""
+
+    def table(self, name):
+        return self
+
+    def delete(self):
+        return self
+
+    def __getattr__(self, k):
+        if k == "execute":
+            def _x():
+                raise RuntimeError("delete timeout (테스트)")
+            return _x
+        return lambda *a, **kw: self
+
+
+class V3Residues(unittest.TestCase):
+    def setUp(self):
+        app._SAVE_WARNINGS.pop("ad_creative_daily", None)
+        app.st.session_state.pop("ad_creative_no_adset", None)
+        app.st.session_state.pop("ad_creative_no_campaign", None)
+
+    def tearDown(self):
+        self.setUp()
+
+    def test_legacy_campaignless_retry_keeps_null_key_warning(self):
+        legacy_cols = pd.DataFrame(columns=["report_date", "channel", "creative", "source",
+                                            "impressions", "clicks", "cost_incl_vat"])
+        df = pd.DataFrame([
+            {"report_date": "2026-12-01", "channel": "메타", "creative": "a", "source": "meta_api",
+             "campaign": "c", "adset": "", "impressions": 10, "clicks": 1, "cost_incl_vat": 1.0},
+            {"report_date": "2026-12-01", "channel": "메타", "creative": None, "source": "meta_api",
+             "campaign": "c", "adset": "", "impressions": 20, "clicks": 2, "cost_incl_vat": 2.0}])
+        calls, purge = [], []
+
+        def _save(name, d, key, src):
+            calls.append("campaign" in d.columns)
+            return 0 if "campaign" in d.columns else len(d)      # campaign 열이 없는 옛 표
+        with _Patch(app, load_table=lambda n: legacy_cols if n == "ad_creative_daily" else pd.DataFrame(),
+                    save_table=_save, _purge_stale_creative=lambda *a, **k: purge.append(1)):
+            n = app.save_ad_creative(df, "test")
+        self.assertEqual(calls, [True, False])                          # campaign 빼고 다시 저장
+        self.assertEqual(n, 1)
+        self.assertIn("키가 빈 행 1개", app._SAVE_WARNINGS.get("ad_creative_daily", ""))
+        self.assertEqual(purge, [])
+
+    def test_purge_failure_is_reported(self):
+        df = pd.DataFrame([{"report_date": "2026-12-01", "channel": "메타", "creative": "a",
+                            "source": "meta_api", "adset": "s", "cost_incl_vat": 1.0}])
+        with _Patch(app, load_table=lambda n: pd.DataFrame(),
+                    save_table=lambda name, d, key, src: len(d), get_supabase_client=lambda: _DelFail()):
+            n = app.save_ad_creative(df, "test")
+        self.assertEqual(n, 1)
+        self.assertIn("옛 행 정리에 실패", app._SAVE_WARNINGS.get("ad_creative_daily", ""))  # sync_log에 성공으로 안 남음
+
+    def test_sync_marks_purge_failure_as_error(self):
+        df = pd.DataFrame([{"report_date": "2026-12-01", "channel": "메타", "creative": "a",
+                            "source": "meta_api", "adset": "s", "cost_incl_vat": 1.0}])
+
+        def _save_ac(d, src):
+            app._SAVE_WARNINGS["ad_creative_daily"] = "소재 실적은 저장했지만 옛 행 정리에 실패했습니다"
+            return len(d)
+        fetchers = [("메타", lambda s, e: df)]
+        with _Patch(app, save_ad_creative=_save_ac, AD_CREATIVE_FETCHERS=fetchers):
+            total, saved, errors = app.sync_ad_creative(pd.DataFrame(), unlimited=True)
+        self.assertEqual(total, 1)
+        self.assertIn("옛 행 정리", errors.get("메타", ""))         # _bg_start가 '일부 실패'로 기록
+
+    def test_upload_warnings_survive_rerun(self):
+        shown = []
+
+        class _SB:
+            def __getattr__(self, k):
+                return lambda m, *a, **kw: shown.append((k, m))
+        app.st.session_state.pop("_flash_notes", None)
+        with _Patch(app, _in_st_run=lambda: True), _Patch(app.st, rerun=lambda: None, sidebar=_SB()):
+            app._notes_reset()
+            app._sidebar_note("키가 빈 행 1개 경고")
+            app._rerun_keeping_notes("저장 완료! 1행")
+            self.assertEqual(app.st.session_state.get("_flash_notes"),
+                             [("success", "저장 완료! 1행"), ("warning", "키가 빈 행 1개 경고")])
+            shown.clear()
+            app._flash_render()                                          # 다음 실행(rerun 뒤)
+        self.assertEqual(shown, [("success", "저장 완료! 1행"), ("warning", "키가 빈 행 1개 경고")])
+        self.assertIsNone(app.st.session_state.get("_flash_notes"))      # 한 번만 보인다
