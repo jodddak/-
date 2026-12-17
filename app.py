@@ -2102,7 +2102,14 @@ def _save_table_impl(name: str, df: pd.DataFrame, on_conflict: str, source_file:
                     break
                 except Exception as _e:
                     _msg = str(_e).lower()
-                    if _try == 2 or not ("cloudflare" in _msg or "<html" in _msg):
+                    # 일시적인 연결 오류도 다시 보낸다(upsert라 같은 행을 다시 보내도 안전) — 2026-12-17
+                    # 재시작 직후 동기화 4개가 한꺼번에 돌 때 '[Errno 11] Resource temporarily unavailable'로
+                    # 소재 GA 저장이 실패했다(sync_log).
+                    _transient = any(t in _msg for t in (
+                        "cloudflare", "<html", "errno 11", "temporarily unavailable", "timed out",
+                        "timeout", "connection reset", "server disconnected", "remoteprotocolerror",
+                        "connection aborted", "502", "503", "504"))
+                    if _try == 2 or not _transient:
                         raise
                     time.sleep(1.5 * (_try + 1))
                     client = get_supabase_client() or client

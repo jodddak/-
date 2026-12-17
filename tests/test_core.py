@@ -125,5 +125,34 @@ class UploadCap(unittest.TestCase):
             app._supabase_raw_client = raw
 
 
+class SaveRetry(unittest.TestCase):
+    def test_transient_error_retried(self):
+        calls = {"n": 0}
+
+        class Q:
+            def upsert(self, *a, **k):
+                return self
+
+            def execute(self):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise OSError("[Errno 11] Resource temporarily unavailable")
+                return None
+
+        class C:
+            def table(self, name):
+                return Q()
+
+        raw = app._supabase_raw_client
+        app._supabase_raw_client = lambda: C()
+        try:
+            n = app.save_table("ad_spend_daily", pd.DataFrame([{"report_date": "2026-12-01", "channel": "메타",
+                                                               "source": "meta_api", "cost_incl_vat": 1.0}]),
+                               "report_date,channel,source", "test")
+        finally:
+            app._supabase_raw_client = raw
+        self.assertEqual((n, calls["n"]), (1, 2))      # 한 번 실패 → 다시 보내서 저장
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
