@@ -8239,6 +8239,196 @@ def _ga4_signup_filter():
             field_name="eventName", string_filter=Filter.StringFilter(value=evs[0])))
     return FilterExpression(filter=Filter(
         field_name="eventName", in_list_filter=Filter.InListFilter(values=evs)))
+# ── 회원가입 수집 성공/실패 기록 (2026-12-17 리뷰 #10) ─────────────────────────────
+# 회원가입은 GA4에 따로 묻는다(eventName 필터, 방문·구매와 다른 요청). 그 요청만 실패하면 예전엔
+# 조용히 0을 넣어 화면이 '가입 0건'으로 보였다 — 실제로 0인지 못 받은 건지 구분이 안 됐다.
+# 이제 실패한 날짜를 따로 남기고, 화면은 그 날짜가 들어간 기간의 회원가입을 0 대신 '수집 실패'로 보인다.
+# 기록은 mail_log 표에 종류별 한 줄(report_key=ga_signup_fail:channel / :creative)로 둔다 — GitHub 예약
+# 실행(sync_job)과 앱 어느 쪽에서 받아도 같은 기록을 본다(표를 새로 만들게 하지 않으려고 이미 쓰는 표를 쓴다).
+# 같은 날짜를 다시 받아 성공하면 기록에서 빠진다. DB의 signups 값은 예전처럼 0으로 저장된다(열 구조를 안 바꿈).
+GA_SIGNUP_FAIL_LABEL = "수집 실패"
+GA_SIGNUP_FAIL_KINDS = ("channel", "creative")
+
+
+@st.cache_resource(show_spinner=False)
+def _ga_signup_fail_box() -> dict:
+    import threading as _th
+    # mem: 종류별 실패 날짜(ISO 문자열) · dirty: 이 프로세스에서 표에 못 남긴 변경이 있음(메모리를 믿는다)
+    # live: 저장하지 않는 '오늘' 미리보기에서 회원가입 조회가 실패한 날짜 {종류: {ISO날짜: 시각}}
+    return {"lock": _th.Lock(), "mem": {}, "dirty": {}, "live": {}}
+
+
+def _ga_signup_ranges_str(dates) -> str:
+    """{'2026-12-01','2026-12-02','2026-12-05'} → '2026-12-01~2026-12-02,2026-12-05'."""
+    ds = sorted({date.fromisoformat(str(d)[:10]) for d in dates if str(d or "").strip()})
+    out, i = [], 0
+    while i < len(ds):
+        j = i
+        while j + 1 < len(ds) and (ds[j + 1] - ds[j]).days == 1:
+            j += 1
+        out.append(str(ds[i]) if i == j else f"{ds[i]}~{ds[j]}")
+        i = j + 1
+    return ",".join(out)
+
+
+def _ga_signup_ranges_parse(s) -> set:
+    out = set()
+    for part in str(s or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            a, _, b = part.partition("~")
+            d0 = date.fromisoformat(a.strip()[:10])
+            d1 = date.fromisoformat((b or a).strip()[:10])
+        except ValueError:
+            continue
+        while d0 <= d1:
+            out.add(str(d0))
+            d0 += timedelta(days=1)
+    return out
+
+
+def _ga_signup_fail_read(kind: str):
+    """표에 남은 실패 날짜(ISO 문자열 set). 표를 못 읽으면 None."""
+    client = get_supabase_client()
+    if client is None:
+        return None
+    try:
+        r = (client.table(TABLES.get("mail_log", "mail_log"))
+             .select("subject").eq("report_key", f"ga_signup_fail:{kind}").limit(1).execute())
+        rows = getattr(r, "data", None) or []
+        return _ga_signup_ranges_parse(rows[0].get("subject")) if rows else set()
+    except Exception as e:
+        logger.warning("회원가입 수집 기록(%s) 읽기 실패: %s", kind, str(e)[:160])
+        return None
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _ga_signup_fail_cached(kind: str):
+    s = _ga_signup_fail_read(kind)
+    return None if s is None else tuple(sorted(s))
+
+
+def ga_signup_failed_dates(kind: str) -> frozenset:
+    """회원가입을 못 받아 0으로 저장된 날짜들(date). 표 기록이 기준이고, 이 프로세스에서 표에 못 남긴
+    변경이 있거나 표를 못 읽으면 메모리 기록을 쓴다."""
+    box = _ga_signup_fail_box()
+    with box["lock"]:
+        dirty = bool(box["dirty"].get(kind))
+        mem = set(box["mem"].get(kind) or ())
+    if not dirty:
+        try:
+            got = _ga_signup_fail_cached(kind)
+        except Exception:
+            got = None
+        if got is not None:
+            mem = set(got)
+    with box["lock"]:
+        _now = time.time()
+        mem |= {d for d, t in (box["live"].get(kind) or {}).items() if _now - t < 900}
+    out = set()
+    for d in mem:
+        try:
+            out.add(date.fromisoformat(str(d)[:10]))
+        except ValueError:
+            pass
+    return frozenset(out)
+
+
+def _ga_signup_live_mark(kind: str, day, failed: bool) -> None:
+    """저장하지 않는 '오늘' GA4 미리보기의 회원가입 조회 결과(10분 캐시와 함께 15분 동안 유효)."""
+    box = _ga_signup_fail_box()
+    k = str(pd.Timestamp(day).date())
+    with box["lock"]:
+        live = box["live"].setdefault(kind, {})
+        if failed:
+            live[k] = time.time()
+        else:
+            live.pop(k, None)
+
+
+def ga_signup_fail_in(kind, start, end) -> list:
+    """기간(start~end) 안의 회원가입 수집 실패 날짜(정렬). kind는 'channel'·'creative' 또는 그 묶음."""
+    if start is None or end is None:
+        return []
+    kinds = (kind,) if isinstance(kind, str) else tuple(kind)
+    s, e = pd.Timestamp(start).date(), pd.Timestamp(end).date()
+    bad = set()
+    for k in kinds:
+        bad |= {d for d in ga_signup_failed_dates(k) if s <= d <= e}
+    return sorted(bad)
+
+
+def ga_signup_fail_text(dates, limit: int = 6) -> str:
+    """[12/03, 12/04, 12/09] → '12/03~12/04, 12/09' (화면 안내용)."""
+    ds = sorted(dates)
+    parts, i = [], 0
+    while i < len(ds):
+        j = i
+        while j + 1 < len(ds) and (ds[j + 1] - ds[j]).days == 1:
+            j += 1
+        parts.append(f"{ds[i]:%m/%d}" if i == j else f"{ds[i]:%m/%d}~{ds[j]:%m/%d}")
+        i = j + 1
+    return ", ".join(parts[:limit]) + (f" 외 {len(parts) - limit}구간" if len(parts) > limit else "")
+
+
+def _ga_signup_fail_notice(dates) -> str:
+    """화면 위 안내 한 줄 — 어느 날짜가 왜 '수집 실패'인지."""
+    return (f"⚠️ 회원가입 {GA_SIGNUP_FAIL_LABEL} — {ga_signup_fail_text(dates)}: GA4에서 회원가입 이벤트를 "
+            f"받지 못한 날입니다. 이 날짜가 들어간 기간의 회원가입·가입률·가입 비용은 0 대신 "
+            f"'{GA_SIGNUP_FAIL_LABEL}'로 표시합니다(방문·구매·매출은 정상). 다음 동기화 때 다시 받습니다.")
+
+
+def _ga_signup_record(kind: str, df, start, end):
+    """GA 데이터를 **저장한 뒤** 부른다 — 그 구간의 회원가입 수집 성공/실패를 기록한다.
+    df.attrs['signup_error']가 있으면 그 구간을 실패로, 없으면 성공(기록에서 지움)으로 남긴다.
+    돌려주는 값: 실패였으면 안내 문구, 아니면 None. 기록 자체가 실패해도 동기화는 막지 않는다."""
+    if start is None or end is None:
+        return None
+    err = None
+    try:
+        err = (getattr(df, "attrs", None) or {}).get("signup_error")
+    except Exception:
+        err = None
+    s, e = pd.Timestamp(start).date(), pd.Timestamp(end).date()
+    span = set()
+    d = s
+    while d <= e:
+        span.add(str(d))
+        d += timedelta(days=1)
+    box = _ga_signup_fail_box()
+    with box["lock"]:
+        base = None if box["dirty"].get(kind) else _ga_signup_fail_read(kind)
+        if base is None:
+            base = set(box["mem"].get(kind) or ())
+        new = (base | span) if err else (base - span)
+        changed = new != base
+        box["mem"][kind] = new
+        if changed:
+            client = get_supabase_client()
+            ok = False
+            if client is not None:
+                try:
+                    client.table(TABLES.get("mail_log", "mail_log")).upsert(
+                        {"report_key": f"ga_signup_fail:{kind}",
+                         "subject": _ga_signup_ranges_str(new) or "-"},
+                        on_conflict="report_key").execute()
+                    ok = True
+                except Exception as ex:
+                    logger.warning("회원가입 수집 기록(%s) 남기기 실패 — 이 프로세스 메모리로 대신: %s",
+                                   kind, str(ex)[:160])
+            box["dirty"][kind] = not ok
+            try:
+                _ga_signup_fail_cached.clear()
+            except Exception:
+                pass
+    if err:
+        return (f"회원가입 이벤트 수집 실패 — 방문·구매·매출은 저장했고, 회원가입은 {s}~{e}를 "
+                f"'{GA_SIGNUP_FAIL_LABEL}'로 표시합니다(다음 동기화 때 다시 받음): {str(err)[:120]}")
+    return None
+
+
 GA4_METRICS = ["totalUsers", "sessions", "transactions", "purchaseRevenue"]
 GA4_LOOKBACK_DAYS = 30      # 최초 연동 시 끌어올 기간
 # GA4는 구매 귀속을 **며칠에 걸쳐 보정한다.** 3일만 다시 받았더니, 그 뒤에 GA4가
@@ -8334,7 +8524,7 @@ def fetch_ga4_channel_daily(start: date, end: date, channel_map: dict = None) ->
     # 회원가입은 GA4 이벤트로 따로 받는다. 같은 요청에 못 넣는 이유는 eventCount가
     # '모든 이벤트'를 세기 때문 — eventName으로 걸러야 가입만 나온다.
     # 이벤트 이름이 회사마다 달라서 Secrets(GA4_SIGNUP_EVENT)로 바꿀 수 있게 뒀다.
-    signup_rows = []
+    signup_rows, signup_err = [], None
     try:
         from google.analytics.data_v1beta.types import Filter, FilterExpression
         offset = 0
@@ -8355,9 +8545,11 @@ def fetch_ga4_channel_daily(start: date, end: date, channel_map: dict = None) ->
             offset += page_size
             if offset >= getattr(resp, "row_count", 0) or not resp.rows:
                 break
-    except Exception:
-        # 이벤트 이름이 없거나 권한이 모자라도 나머지 지표는 살려야 한다
-        signup_rows = []
+    except Exception as e:
+        # 이벤트 이름이 없거나 권한이 모자라도 나머지 지표는 살려야 한다. 대신 **실패했다는 사실**을
+        # 같이 돌려준다(리뷰 #10) — 예전엔 0으로 채워 '가입 0건'과 구분이 안 됐다.
+        signup_rows, signup_err = [], (str(e) or type(e).__name__)
+        logger.warning("GA4 채널 회원가입 조회 실패(%s~%s): %s", start, end, signup_err[:200])
 
     out = pd.DataFrame(rows_out)
     if signup_rows:
@@ -8378,7 +8570,9 @@ def fetch_ga4_channel_daily(start: date, end: date, channel_map: dict = None) ->
         out["channel"] = out["source_medium"].map(lambda sm: channel_map.get(str(sm).strip().lower()))
     else:
         out["channel"] = None
-    return out.reset_index(drop=True)
+    out = out.reset_index(drop=True)
+    out.attrs["signup_error"] = signup_err      # 저장하는 쪽이 _ga_signup_record로 기록한다
+    return out
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -8550,13 +8744,15 @@ def fetch_ga4_creative_daily(start: date, end: date, channel_map: dict = None) -
     if not base:
         return pd.DataFrame()
 
-    signup_rows = []
+    signup_rows, signup_err = [], None
     try:
         from google.analytics.data_v1beta.types import Filter, FilterExpression
         signup_rows = _run(["eventCount"], dim_filter=_ga4_signup_filter(),
                            out_key="signups")
-    except Exception:
-        signup_rows = []
+    except Exception as e:
+        # 실패를 0으로 숨기지 않는다(리뷰 #10) — 저장하는 쪽이 이 구간을 '수집 실패'로 기록한다
+        signup_rows, signup_err = [], (str(e) or type(e).__name__)
+        logger.warning("GA4 소재 회원가입 조회 실패(%s~%s): %s", start, end, signup_err[:200])
 
     out = pd.DataFrame(base)
     keys = ["report_date", "source_medium", "campaign", "creative", "utm_id", "user_type"]
@@ -8588,7 +8784,9 @@ def fetch_ga4_creative_daily(start: date, end: date, channel_map: dict = None) -
             lambda sm: channel_map.get(str(sm).strip().lower()))
     else:
         out["channel"] = None
-    return out.reset_index(drop=True)
+    out = out.reset_index(drop=True)
+    out.attrs["signup_error"] = signup_err
+    return out
 
 
 def ga4_signup_candidates(start: date, end: date) -> tuple:
@@ -8779,8 +8977,13 @@ def sync_ga4_creative_daily(existing: pd.DataFrame, channel_map: dict, force_ful
             "GA4에서 데이터는 받았지만 저장에 실패했습니다 — "
             + (_SAVE_ERRORS.get("ga_creative_daily") or "ga_creative_daily 테이블 확인 필요")
         )
+    # 회원가입 수집 성공/실패를 기록한다(리뷰 #10). 실패면 오늘 '통째로 다시 받기'를 끝낸 걸로 치지 않는다 —
+    # 다음 동기화가 같은 구간을 다시 받아 실패 표시를 지운다.
+    _su_msg = _ga_signup_record("creative", df, start, end)
     if _perr:
-        return n, start, end, _perr
+        return n, start, end, (_perr + (f" · {_su_msg}" if _su_msg else ""))
+    if _su_msg:
+        return n, start, end, _su_msg
     if _deep:
         _ga4_deep_mark("creative")
     return n, start, end, None
@@ -9085,8 +9288,13 @@ def refetch_ga4_channel_range(lookup: dict, start: date, end: date):
     if fresh is None or fresh.empty:
         return 0, "GA4에서 받은 데이터가 없어 지우지 않았습니다."
     # 저장 먼저, 성공하면 그 기간의 옛 행만 지운다(리뷰 P1-5)
-    return save_then_prune("ga_channel_daily", fresh, "report_date,source_medium,user_type",
-                           "GA4 기간 재수집", gte={"report_date": start}, lte={"report_date": end})
+    n, err = save_then_prune("ga_channel_daily", fresh, "report_date,source_medium,user_type",
+                             "GA4 기간 재수집", gte={"report_date": start}, lte={"report_date": end})
+    if n:
+        _su_msg = _ga_signup_record("channel", fresh, start, end)
+        if _su_msg:
+            err = (err + " · " + _su_msg) if err else _su_msg
+    return n, err
 
 
 def backfill_ga4_range(kind: str, channel_map: dict, start: date, end: date):
@@ -9110,6 +9318,7 @@ def backfill_ga4_range(kind: str, channel_map: dict, start: date, end: date):
            else "report_date,source_medium,user_type")
 
     total, cur = 0, start
+    su_fail = []                 # 회원가입만 못 받은 달(리뷰 #10)
     prog = st.progress(0.0, text="GA4에서 과거 데이터를 받는 중...")
     span = max((end - start).days, 1)
     while cur <= end:
@@ -9120,11 +9329,17 @@ def backfill_ga4_range(kind: str, channel_map: dict, start: date, end: date):
             prog.empty()
             return total, f"{cur:%Y-%m} 조회 실패: {e}"
         if df is not None and not df.empty:
-            total += save_table(table, df, key, "GA4 과거 보정")
+            _n = save_table(table, df, key, "GA4 과거 보정")
+            total += _n
+            if _n and _ga_signup_record("creative" if kind == "creative" else "channel", df, cur, nxt):
+                su_fail.append(f"{cur:%Y-%m}")
         prog.progress(min((nxt - start).days / span, 1.0),
                       text=f"{cur:%Y-%m} 완료 · 누적 {total:,}행")
         cur = nxt + timedelta(days=1)
     prog.empty()
+    if su_fail:
+        return total, (f"회원가입 이벤트 수집 실패({', '.join(su_fail)}) — 방문·구매·매출은 저장했고, "
+                       f"그 달 회원가입은 '{GA_SIGNUP_FAIL_LABEL}'로 표시합니다. 다시 받아주세요.")
     return total, None
 
 
@@ -9162,8 +9377,12 @@ def sync_ga4_channel_daily(existing: pd.DataFrame, channel_map: dict, force_full
             + (_SAVE_ERRORS.get("ga_channel_daily")
                or "ga_channel_daily 테이블이 없을 수 있습니다(ga4_tables.sql 실행 필요)")
         )
+    # 회원가입 수집 성공/실패 기록(리뷰 #10) — 실패면 통째로 다시 받기를 끝낸 걸로 치지 않는다
+    _su_msg = _ga_signup_record("channel", df, start, end)
     if _perr:
-        return n, start, end, _perr
+        return n, start, end, (_perr + (f" · {_su_msg}" if _su_msg else ""))
+    if _su_msg:
+        return n, start, end, _su_msg
     if _deep:
         _ga4_deep_mark("channel")
     return n, start, end, None
@@ -10084,9 +10303,10 @@ def _v4_actions_html(media, spend_map, is_new, start, end) -> str:
         '</div></div>')
 
 
-def _v4_row_new(name, r, cost, extra_cls=""):
+def _v4_row_new(name, r, cost, extra_cls="", su_fail=False):
     """신규 고객 발굴 표의 한 줄.
-    핵심 지표: 신규가입 수 · 신규가입 CAC · 신규 첫구매 CAC · 신규 ROAS."""
+    핵심 지표: 신규가입 수 · 신규가입 CAC · 신규 첫구매 CAC · 신규 ROAS.
+    su_fail이면 회원가입을 GA4에서 못 받은 기간 — 회원가입·가입률·가입 CAC를 0 대신 '수집 실패'로(리뷰 #10)."""
     users = float(r["users"] or 0)
     new = float(r["new"] or 0)
     sign = float(r.get("signup", 0) or 0)
@@ -10101,13 +10321,19 @@ def _v4_row_new(name, r, cost, extra_cls=""):
     NA = '<span class="fv4-na">\u2014</span>'
     roas_txt = f"{roas:,.0f}%" if roas else NA
     n = lambda v: NA if v is None else f'\u20a9{v:,.0f}'
+    if su_fail:
+        _sign_td = f'<td data-v="-1" data-fail="1"><span class="fv4-na">{GA_SIGNUP_FAIL_LABEL}</span></td>'
+        _rate_td = f'<td data-v="-1">{NA}</td>'
+        cac_sign = None
+    else:
+        _sign_td = f'<td data-v="{sign:.0f}">{_v4_num(sign)}</td>'
+        _rate_td = f'<td data-v="{sign_rate:.3f}">{sign_rate:.2f}%</td>'
     return (
         f'<tr class="{extra_cls}"><td class="l">{name}</td>'
         f'<td data-v="{users:.0f}">{_v4_num(users)}</td>'
         f'<td data-v="{new:.0f}">{_v4_num(new)}</td>'
         f'<td data-v="{share:.2f}"><span class="fv4-bk-share">{share:.1f}%</span></td>'
-        f'<td data-v="{sign:.0f}">{_v4_num(sign)}</td>'
-        f'<td data-v="{sign_rate:.3f}">{sign_rate:.2f}%</td>'
+        + _sign_td + _rate_td +
         f'<td data-v="{conv:.0f}">{_v4_num(conv)}</td>'
         f'<td data-v="{buy_rate:.3f}">{buy_rate:.2f}%</td>'
         f'<td data-v="{rev:.0f}">\u20a9{rev:,.0f}</td>'
@@ -10165,11 +10391,16 @@ def _v4_funnel_html(stages: list, benchmarks: dict) -> str:
     벤치마크 미달 단계는 병목(⚠)으로 하이라이트한다."""
     # 단계별 전환율과 벤치마크 대비 달성도를 먼저 구해서, '가장 많이 모자란 한 단계'만
     # 병목으로 칠한다(미달 단계를 전부 칠하면 매번 두세 칸이 빨개져서 신호가 죽는다).
+    # 값이 None인 단계는 '수집 실패'(회원가입을 GA4에서 못 받은 기간, 리뷰 #10) — 그 단계와 다음 단계의
+    # 전환율은 계산하지 않고(—) 병목 후보에서도 뺀다.
     rates, ratios = {}, {}
     for i, (label, value) in enumerate(stages):
         if i == 0:
             continue
         prev_v = stages[i - 1][1]
+        if value is None or prev_v is None:
+            rates[label] = None
+            continue
         rates[label] = (value / prev_v * 100) if prev_v else 0
         bench = benchmarks.get(label)
         if bench:
@@ -10182,13 +10413,16 @@ def _v4_funnel_html(stages: list, benchmarks: dict) -> str:
     for i, (label, value) in enumerate(stages):
         if i > 0:
             parts.append(
-                f'<div class="fv4-conv{" low" if label == worst else ""}">{rates[label]:.1f}%</div>'
+                f'<div class="fv4-conv{" low" if label == worst else ""}">'
+                + ("\u2014" if rates[label] is None else f"{rates[label]:.1f}%") + '</div>'
             )
         hot = label == worst
         mark = " ⚠" if hot else ""
+        _vtxt = (f'<span class="fv4-na">{GA_SIGNUP_FAIL_LABEL}</span>' if value is None
+                 else _v4_num(value))
         parts.append(
             f'<div class="fv4-stage{" hot" if hot else ""}">'
-            f'<div class="fv4-stage-v">{_v4_num(value)}</div>'
+            f'<div class="fv4-stage-v">{_vtxt}</div>'
             f'<div class="fv4-stage-l">{label}{mark}</div></div>'
         )
     return '<div class="fv4-funnel">' + "".join(parts) + "</div>"
@@ -11304,31 +11538,56 @@ def fetch_kakao_moment_device(start: date, end: date) -> dict:
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def fetch_ga4_device_by_source(start: date, end: date) -> pd.DataFrame:
-    """GA4 [세션 소스/매체 × 기기] 구매·매출·회원가입 기간 합계 — 채널 성과 PC/MO 하위 줄용."""
+def _ga4_device_base(start: date, end: date) -> list:
+    """GA4 [세션 소스/매체 × 기기] 구매·매출 기간 합계(30분 캐시)."""
     client, err = get_ga4_client()
     prop = _ga4_property_id()
     if client is None or not prop:
-        return pd.DataFrame()
+        return []
     from google.analytics.data_v1beta.types import DateRange, Dimension, Metric, RunReportRequest
     dims = [Dimension(name="sessionSourceMedium"), Dimension(name="deviceCategory")]
     rng = [DateRange(start_date=str(start), end_date=str(end))]
     resp = client.run_report(RunReportRequest(
         property=f"properties/{prop}", date_ranges=rng, dimensions=dims,
         metrics=[Metric(name="transactions"), Metric(name="purchaseRevenue")], limit=100_000))
-    rows = [{"source_medium": r.dimension_values[0].value, "device": r.dimension_values[1].value,
+    return [{"source_medium": r.dimension_values[0].value, "device": r.dimension_values[1].value,
              "conversions": float(r.metric_values[0].value or 0),
              "revenue": float(r.metric_values[1].value or 0), "signups": 0.0} for r in resp.rows]
-    try:
-        resp = client.run_report(RunReportRequest(
-            property=f"properties/{prop}", date_ranges=rng, dimensions=dims,
-            metrics=[Metric(name="eventCount")], dimension_filter=_ga4_signup_filter(), limit=100_000))
-        rows += [{"source_medium": r.dimension_values[0].value, "device": r.dimension_values[1].value,
-                  "conversions": 0.0, "revenue": 0.0, "signups": float(r.metric_values[0].value or 0)}
-                 for r in resp.rows]
-    except Exception:
-        pass
-    return pd.DataFrame(rows)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _ga4_device_signups(start: date, end: date) -> list:
+    """같은 단위의 회원가입. 실패하면 예외를 그대로 올린다 — 캐시에 '실패'가 30분 남지 않게."""
+    client, err = get_ga4_client()
+    prop = _ga4_property_id()
+    if client is None or not prop:
+        return []
+    from google.analytics.data_v1beta.types import DateRange, Dimension, Metric, RunReportRequest
+    dims = [Dimension(name="sessionSourceMedium"), Dimension(name="deviceCategory")]
+    rng = [DateRange(start_date=str(start), end_date=str(end))]
+    resp = client.run_report(RunReportRequest(
+        property=f"properties/{prop}", date_ranges=rng, dimensions=dims,
+        metrics=[Metric(name="eventCount")], dimension_filter=_ga4_signup_filter(), limit=100_000))
+    return [{"source_medium": r.dimension_values[0].value, "device": r.dimension_values[1].value,
+             "conversions": 0.0, "revenue": 0.0, "signups": float(r.metric_values[0].value or 0)}
+            for r in resp.rows]
+
+
+def fetch_ga4_device_by_source(start: date, end: date) -> pd.DataFrame:
+    """GA4 [세션 소스/매체 × 기기] 구매·매출·회원가입 기간 합계 — 채널 성과 PC/MO 하위 줄용.
+    회원가입 조회만 실패하면 0으로 채우지 않고 '_su_fail' 열을 True로 단다(리뷰 #10)."""
+    rows = list(_ga4_device_base(start, end) or [])
+    su_fail = False
+    if rows:
+        try:
+            rows += list(_ga4_device_signups(start, end) or [])
+        except Exception as e:
+            su_fail = True
+            logger.warning("GA4 기기별 회원가입 조회 실패(%s~%s): %s", start, end, str(e)[:200])
+    out = pd.DataFrame(rows)
+    if not out.empty:
+        out["_su_fail"] = su_fail
+    return out
 
 
 def _cp_kakao_device_split(master: pd.DataFrame, parent: dict, start: date, end: date,
@@ -11340,11 +11599,15 @@ def _cp_kakao_device_split(master: pd.DataFrame, parent: dict, start: date, end:
         dev = fetch_kakao_moment_device(start, end) or {}
     ga = {"PC": [0.0, 0.0, 0.0], "MO": [0.0, 0.0, 0.0]}
     ga_ok = False
+    # 부모 줄 회원가입이 '수집 실패'거나 기기별 회원가입 조회가 실패하면 하위 줄도 '수집 실패'(리뷰 #10)
+    su_fail = bool(parent.get("_su_fail"))
     try:
         g = fetch_ga4_device_by_source(start, end)
     except Exception:
         g = pd.DataFrame()
     if g is not None and not g.empty:
+        if "_su_fail" in g.columns and bool(g["_su_fail"].astype(bool).any()):
+            su_fail = True
         match = _cp_media_matcher(master)
         g = g[g["source_medium"].map(match) == parent.get("매체")]
         for _, r in g.iterrows():
@@ -11364,6 +11627,9 @@ def _cp_kakao_device_split(master: pd.DataFrame, parent: dict, start: date, end:
             tot = ga["PC"][i] + ga["MO"][i]
             rec[key] = (float(parent.get(key) or 0) * ga[lbl][i] / tot if tot > 0
                         else (0.0 if ga_ok else None))
+        if su_fail:
+            rec["회원가입"] = None
+            rec["_su_fail"] = True
         cost = rec["비용"]
         rec["GA ROAS"] = (rec["GA매출"] / cost * 100) if (cost and rec["GA매출"] is not None) else None
         out.append(rec)
@@ -13920,6 +14186,8 @@ def _auto_topup_ga_creative_work(box: dict, days: int = 4) -> str:
             if _perr:
                 # 저장은 됐지만 옛 행 정리를 건너뜀/실패 — 부분 실패로 남긴다(2026-12-17 재검수)
                 failed.append(f"{d:%m/%d} {str(_perr)[:80]}")
+            if _ga_signup_record("creative", df, d, d):
+                failed.append(f"{d:%m/%d} 회원가입 수집 실패")
             fixed.append(f"{d:%m/%d}")
         if fixed or failed:
             try:
@@ -16154,6 +16422,8 @@ def _with_ga4_today(df: pd.DataFrame, kind: str, channel_map: dict, end: date) -
     td = _ga4_today(kind, channel_map or {}, today)
     if td is None or td.empty:
         return df
+    # 오늘 미리보기에서 회원가입만 못 받았으면 오늘을 '수집 실패'로(리뷰 #10)
+    _ga_signup_live_mark(kind, today, bool((getattr(td, "attrs", None) or {}).get("signup_error")))
     td = td.copy()
     base = df.copy() if df is not None else pd.DataFrame()
     if not base.empty and "report_date" in base.columns:
@@ -16816,8 +17086,9 @@ def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budg
 # ── 채널 성과 표 HTML 조각(2026-12-17 재검수: 매체명·구분·하위 줄 이름·토글 라벨 이스케이프) ─────────
 # 매체명은 매체 마스터·대행사 파일·API에서 오는 외부 값이다. 속성(data-*)과 글자 모두 _esc로 감싼다.
 # 브라우저는 속성의 &amp; 등을 풀어서 dataset에 넘기므로 표의 JS(펼치기·정렬·선택)는 원래 이름을 그대로 받는다.
-def _cp_sub_rows_html(parent_name, subs, kind: str = "dev", open_now=None) -> str:
-    """매체 줄 아래 펼쳐지는 PC/MO·신규/리타겟 하위 줄들."""
+def _cp_sub_rows_html(parent_name, subs, kind: str = "dev", open_now=None, su_fail: bool = False) -> str:
+    """매체 줄 아래 펼쳐지는 PC/MO·신규/리타겟 하위 줄들.
+    su_fail(또는 줄의 _su_fail)이면 회원가입·가입당비용 칸을 0 대신 '수집 실패'로(리뷰 #10)."""
     mute = '<span class="cp-mute">—</span>'
     rows = []
     _disp = "" if open_now == (parent_name, kind) else "display:none"
@@ -16838,6 +17109,11 @@ def _cp_sub_rows_html(parent_name, subs, kind: str = "dev", open_now=None) -> st
         _roas_v = mute if _roas is None else f"{_roas:,.1f}%"
         _su = s.get("회원가입")
         _cpsu = (_cost / _su) if (_su and _cost is not None) else None
+        _sf = bool(su_fail or s.get("_su_fail"))
+        if _sf:
+            _cpsu = None
+        _su_td = (f'<td data-v="-1" data-fail="1"><span class="cp-mute">{GA_SIGNUP_FAIL_LABEL}</span></td>'
+                  if _sf else f'<td data-v="{dv(s.get("회원가입"))}">{fmt_i(s.get("회원가입"))}</td>')
         rows.append(
             f'<tr class="cp-subrow" data-parent="{_pn}" data-kind="{_kd}" style="{_disp}">'
             f'<td class="l"></td>'
@@ -16847,7 +17123,7 @@ def _cp_sub_rows_html(parent_name, subs, kind: str = "dev", open_now=None) -> st
             f'<td data-v="{dv(_ctr, 3)}">{_ctr_v}</td>'
             f'<td data-v="{dv(_cpc)}">{fmt_w(_cpc)}</td>'
             f'<td data-v="{dv(_cost)}">{fmt_w(_cost)}</td>'
-            f'<td data-v="{dv(s.get("회원가입"))}">{fmt_i(s.get("회원가입"))}</td>'
+            + _su_td +
             f'<td data-v="{dv(_cpsu)}">{fmt_w(_cpsu)}</td>'
             f'<td data-v="{dv(s["GA구매"])}">{fmt_i(s["GA구매"])}</td>'
             f'<td data-v="{dv(s["GA매출"])}">{fmt_w(s["GA매출"])}</td>'
@@ -17160,6 +17436,12 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
     # 카드·표가 **즉시** 바뀐다. 구분별 카드는 미리 다 만들어 두고 버튼이 보이기만 바꾼다.
     scope_f = "전체"
     view = df.sort_values("_order")
+    # 회원가입을 GA4에서 못 받은 날짜가 이 기간에 있으면 회원가입·가입당비용을 '수집 실패'로(리뷰 #10)
+    _su_fail = ga_signup_fail_in("channel", start, end)
+    if _su_fail:
+        st.warning(_ga_signup_fail_notice(_su_fail))
+        view = view.copy()
+        view["_su_fail"] = True
 
     _perf("성과:KPI 전")
     # ── 상단 KPI (구분별로 미리 만든다) ─────────────────────
@@ -17330,7 +17612,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
         st.caption(f"GFA 외부몰 신규/리타겟 하위 줄을 못 만들었습니다 — {str(_e)[:120]}")
 
     def _sub_rows_html(parent_name, subs, kind="dev"):
-        return _cp_sub_rows_html(parent_name, subs, kind, _open_now)
+        return _cp_sub_rows_html(parent_name, subs, kind, _open_now, su_fail=bool(_su_fail))
 
     body = []
     _idle_names = []
@@ -17345,8 +17627,10 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
         ctr_v = ('<span class="cp-mute">—</span>' if _ctr is None else f'{_ctr:.2f}%')
         # 가입당비용 = 광고비 ÷ GA 회원가입(회원가입_신규·sign_up)
         _su = float(r.get("회원가입") or 0)
-        _cpsu = (_cost / _su) if _su > 0 else None
+        _cpsu = (_cost / _su) if (_su > 0 and not _su_fail) else None
         cpsu_v = ('<span class="cp-mute">—</span>' if _cpsu is None else _cp_won(_cpsu))
+        su_td = (f'<td data-v="-1" data-fail="1"><span class="cp-mute">{GA_SIGNUP_FAIL_LABEL}</span></td>'
+                 if _su_fail else f'<td data-v="{_su:.0f}">{_cp_int(_su)}</td>')
         cpc_v = ('<span class="cp-mute">—</span>' if _cpc is None else _cp_won(_cpc))
         roas_v = ('<span class="cp-mute">—</span>'
                   if r["GA ROAS"] is None or pd.isna(r["GA ROAS"])
@@ -17387,7 +17671,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
             f'<td data-v="{(_ctr if _ctr is not None else -1):.3f}">{ctr_v}</td>'
             f'<td data-v="{(_cpc if _cpc is not None else -1):.0f}">{cpc_v}</td>'
             f'<td data-v="{r["비용"]:.0f}">{_cp_won(r["비용"])}</td>'
-            f'<td data-v="{_su:.0f}">{_cp_int(_su)}</td>'
+            + su_td +
             f'<td data-v="{(_cpsu if _cpsu is not None else -1):.0f}">{cpsu_v}</td>'
             f'<td data-v="{r["GA구매"]:.0f}">{_cp_int(r["GA구매"])}</td>'
             f'<td data-v="{r["GA매출"]:.0f}">{_cp_won(r["GA매출"])}</td>'
@@ -17403,7 +17687,8 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
     _perf("성과:합계 전")
     s_cost, s_bud = view["비용"].sum(), view["월예산"].sum()
     s_su = float(view["회원가입"].sum()) if "회원가입" in view.columns else 0.0
-    s_cpsu = _cp_won(s_cost / s_su) if s_su > 0 else '<span class="cp-mute">—</span>'
+    s_cpsu = _cp_won(s_cost / s_su) if (s_su > 0 and not _su_fail) else '<span class="cp-mute">—</span>'
+    s_su_v = (f'<span class="cp-mute">{GA_SIGNUP_FAIL_LABEL}</span>' if _su_fail else _cp_int(s_su))
     s_roas = f'{tot_rev / s_cost * 100:,.1f}%' if s_cost > 0 else '<span class="cp-mute">—</span>'
     s_pace = f'{s_cost / s_bud * 100:,.1f}%' if s_bud > 0 else '<span class="cp-mute">—</span>'
     _s_imp, _s_clk = float(view["노출"].sum()), float(view["클릭"].sum())
@@ -17420,7 +17705,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
         f'<td data-k="imp">{_cp_int(view["노출"].sum())}</td><td data-k="clk">{_cp_int(view["클릭"].sum())}</td>'
         f'<td data-k="ctr">{s_ctr}</td><td data-k="cpc">{s_cpc}</td>'
         f'<td data-k="cost">{_cp_won(s_cost)}</td>'
-        f'<td data-k="su">{_cp_int(s_su)}</td><td data-k="cpsu">{s_cpsu}</td>'
+        f'<td data-k="su">{s_su_v}</td><td data-k="cpsu">{s_cpsu}</td>'
         f'<td data-k="conv">{_cp_int(tot_conv)}</td>'
         f'<td data-k="rev">{_cp_won(tot_rev)}</td><td data-k="roas">{s_roas}</td>'
         f'<td data-k="bud">{_cp_won(s_bud)}</td><td data-k="pace">{s_pace}</td></tr>')
@@ -17639,6 +17924,9 @@ tr.cp-selrow td{background:#EAF0FF;font-weight:800;color:#1E3A8A;border-top:2px 
   function won(v){return '\u20A9'+Math.round(v).toLocaleString('ko-KR');}
   function n0(v){return Math.round(v).toLocaleString('ko-KR');}
   var DASH='<span class="cp-mute">\u2014</span>';
+  // 회원가입 '수집 실패' 칸(data-fail)이 섞이면 합계도 숫자 대신 수집 실패로(리뷰 #10)
+  var SUF='<span class="cp-mute">\uc218\uc9d1 \uc2e4\ud328</span>';
+  function sufail(r){var c=r.cells[7];return !!(c&&c.hasAttribute('data-fail'));}
   function update(){
     var rs=mains(), sel=rs.filter(function(r){return r.querySelector('.cp-chk').checked;});
     rs.forEach(function(r){
@@ -17656,10 +17944,10 @@ tr.cp-selrow td{background:#EAF0FF;font-weight:800;color:#1E3A8A;border-top:2px 
     if(!sel.length){bar.style.display='none';row.style.display='none';only=false;
       bar.querySelector('.cp-selonly').classList.remove('on');
       bar.querySelector('.cp-selonly').textContent='선택한 매체만 보기';fit();return;}
-    var t={imp:0,clk:0,cost:0,su:0,conv:0,rev:0,bud:0};
+    var t={imp:0,clk:0,cost:0,su:0,conv:0,rev:0,bud:0,suf:false};
     sel.forEach(function(r){t.imp+=num(r,2);t.clk+=num(r,3);t.cost+=num(r,6);t.su+=num(r,7);
-      t.conv+=num(r,9);t.rev+=num(r,10);t.bud+=num(r,12);});
-    var v={imp:n0(t.imp),clk:n0(t.clk),su:n0(t.su),cpsu:t.su>0?won(t.cost/t.su):DASH,
+      t.conv+=num(r,9);t.rev+=num(r,10);t.bud+=num(r,12);if(sufail(r))t.suf=true;});
+    var v={imp:n0(t.imp),clk:n0(t.clk),su:t.suf?SUF:n0(t.su),cpsu:(t.su>0&&!t.suf)?won(t.cost/t.su):DASH,
       ctr:t.imp>0?(t.clk/t.imp*100).toFixed(2)+'%':DASH,
       cpc:t.clk>0?won(t.cost/t.clk):DASH, cost:won(t.cost), conv:n0(t.conv), rev:won(t.rev),
       roas:t.cost>0?(t.rev/t.cost*100).toLocaleString('ko-KR',{minimumFractionDigits:1,maximumFractionDigits:1})+'%':DASH,
@@ -17705,13 +17993,14 @@ tr.cp-selrow td{background:#EAF0FF;font-weight:800;color:#1E3A8A;border-top:2px 
       tot.querySelector('.cp-totlbl').textContent = scope ? ('합계 ('+scope+')') : '합계';
       if(!scope){Array.prototype.forEach.call(tot.querySelectorAll('td[data-k]'),function(c){c.innerHTML=tot0[c.getAttribute('data-k')];});}
       else{
-        var t={imp:0,clk:0,cost:0,su:0,conv:0,rev:0,bud:0};
+        var t={imp:0,clk:0,cost:0,su:0,conv:0,rev:0,bud:0,suf:false};
         every.filter(function(r){return r.getAttribute('data-scope')===scope;}).forEach(function(r){
           t.imp+=num(r,2);t.clk+=num(r,3);t.cost+=num(r,6);t.su+=num(r,7);t.bud+=num(r,12);
+          if(sufail(r))t.suf=true;
           // 외부몰 외에는 매체 신고 매출을 섞지 않는다(서버 합계와 같은 규칙)
           if(scope==='외부몰' || r.getAttribute('data-basis')!=='매체'){t.conv+=num(r,9);t.rev+=num(r,10);}
         });
-        var v={imp:n0(t.imp),clk:n0(t.clk),su:n0(t.su),cpsu:t.su>0?won(t.cost/t.su):DASH,
+        var v={imp:n0(t.imp),clk:n0(t.clk),su:t.suf?SUF:n0(t.su),cpsu:(t.su>0&&!t.suf)?won(t.cost/t.su):DASH,
           ctr:t.imp>0?(t.clk/t.imp*100).toFixed(2)+'%':DASH,
           cpc:t.clk>0?won(t.cost/t.clk):DASH, cost:won(t.cost), conv:n0(t.conv), rev:won(t.rev),
           roas:t.cost>0?(t.rev/t.cost*100).toLocaleString('ko-KR',{minimumFractionDigits:1,maximumFractionDigits:1})+'%':DASH,
@@ -22638,8 +22927,9 @@ def _adset_short(a) -> str:
     return str(a or "").strip()
 
 
-def _gc_row_html(r, media, extra_cls="", img_url=None, show_img=False) -> str:
-    """소재 한 줄. media는 _gc_media_by_key에서 찾은 매체 실적(없으면 None)."""
+def _gc_row_html(r, media, extra_cls="", img_url=None, show_img=False, su_fail=False) -> str:
+    """소재 한 줄. media는 _gc_media_by_key에서 찾은 매체 실적(없으면 None).
+    su_fail이면 회원가입을 GA4에서 못 받은 기간 — 회원가입·가입당비용을 0 대신 '수집 실패'로(리뷰 #10)."""
     ses = float(r["sessions"] or 0)
     conv = float(r["conv"] or 0)
     rev = float(r["rev"] or 0)
@@ -22652,7 +22942,9 @@ def _gc_row_html(r, media, extra_cls="", img_url=None, show_img=False) -> str:
         su = 0.0 if su != su else su
     except Exception:
         su = 0.0
-    cpsu = (cost / su) if (su > 0 and cost > 0) else 0.0
+    cpsu = (cost / su) if (su > 0 and cost > 0 and not su_fail) else 0.0
+    _su_td = (f'<td data-v="-1" data-fail="1"><span class="fv4-na">{GA_SIGNUP_FAIL_LABEL}</span></td>'
+              if su_fail else f'<td data-v="{su:.0f}">{_v4_num(su)}</td>')
 
     # 외부몰은 GA4에 매출이 안 잡히므로 매체가 신고한 전환·매출을 쓴다.
     # (평소엔 안 쓴다 — 매체마다 기준이 달라 서로 못 더하기 때문. 여기선 대안이 없다.)
@@ -22732,7 +23024,7 @@ def _gc_row_html(r, media, extra_cls="", img_url=None, show_img=False) -> str:
         f'<td data-v="{ctr:.3f}">{f"{ctr:.2f}%" if imp else "-"}</td>'
         f'<td data-v="{cpc:.0f}">{(f"{cpc:,.0f}원" if cpc else "-")}</td>'
         f'<td data-v="{cost:.0f}">{(f"{cost:,.0f}원" if cost else "-")}</td>'
-        f'<td data-v="{su:.0f}">{_v4_num(su)}</td>'
+        + _su_td +
         f'<td data-v="{cpsu:.0f}">{(f"{cpsu:,.0f}원" if cpsu else "-")}</td>'
         f'<td data-v="{conv:.0f}">{_v4_num(conv)}</td>'
         f'<td data-v="{rev:.0f}">{_v4_num(rev, "원")}</td>'
@@ -22762,7 +23054,7 @@ def _gc_plain(s) -> tuple:
     return head.strip(), sub.strip()
 
 
-def _gc_row_record(r, media, img_url=None, is_total=False) -> dict:
+def _gc_row_record(r, media, img_url=None, is_total=False, su_fail=False) -> dict:
     """엑셀 한 줄. 화면 표(_gc_row_html)와 **같은 계산**을 쓴다 —
     숫자가 갈리면 엑셀을 믿을 수 없게 되므로 판정 로직까지 그대로 맞춘다."""
     ses = float(r["sessions"] or 0)
@@ -22878,7 +23170,9 @@ def _gc_row_record(r, media, img_url=None, is_total=False) -> dict:
         "노출": _r0(imp), "클릭": _r0(clk), "CTR(%)": round(ctr, 2),
         "CPC": _r0((cost / clk) if clk else 0.0),
         "광고비(VAT+)": _r0(cost),
-        "회원가입": _r0(_su_x), "가입당비용": _r0((cost / _su_x) if (_su_x > 0 and cost > 0) else 0.0),
+        # 회원가입을 못 받은 기간은 엑셀에도 0 대신 '수집 실패'(리뷰 #10)
+        "회원가입": GA_SIGNUP_FAIL_LABEL if su_fail else _r0(_su_x),
+        "가입당비용": None if su_fail else _r0((cost / _su_x) if (_su_x > 0 and cost > 0) else 0.0),
         "방문(세션)": _r0(ses),
         "구매": round(conv, 1) if conv != round(conv) else _r0(conv), "매출": _r0(rev), "객단가": _r0(aov),
         "ROAS(%)": (round(roas, 1) if roas is not None else None), "판정": label, "사유": _why, "경과일": _age,
@@ -23806,6 +24100,11 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             d = pd.concat([d[d["report_date"] != kst_today()], _td], ignore_index=True)
         st.caption("📡 **오늘** GA 구매·매출은 GA4에서 바로 받은 값입니다(10분마다 새로 받음, GA4 집계가 몇 시간 늦어 "
                    "실제보다 적을 수 있음). 매체 노출·클릭·광고비는 **어제까지**만 들어와 오늘 몫은 비어 있습니다.")
+    # 회원가입을 GA4에서 못 받은 날짜(리뷰 #10) — 소재 줄은 소재 GA 표, TOTAL은 채널 GA 표 기준일 때가 있어 둘 다 본다
+    _gc_su_fail = ga_signup_fail_in("creative", start, end)
+    _gc_su_fail_ch = ga_signup_fail_in("channel", start, end)
+    if _gc_su_fail or _gc_su_fail_ch:
+        st.warning(_ga_signup_fail_notice(sorted(set(_gc_su_fail) | set(_gc_su_fail_ch))))
 
     level = st.radio("보기 단위", ["소재", "타겟팅", "캠페인", "매체"],
                      horizontal=True, key="gc_level")
@@ -24726,6 +25025,11 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                             continue
                         if _perr:
                             st.write(f"   ⚠️ {_perr}")
+                            _ok = False
+                        _su_msg = _ga_signup_record("channel" if _tbl == "ga_channel_daily" else "creative",
+                                                    _df, start, end)
+                        if _su_msg:
+                            st.write(f"   ⚠️ {_su_msg}")
                             _ok = False
                         st.write(f"   ✅ {_n:,}행으로 교체")
                     _st4.update(label="다시 받기 완료" if _ok else "일부 실패",
@@ -25932,8 +26236,9 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 # 이미지는 화면 토글과 무관하게 찾아둔다(엑셀에는 넣을 수 있어야 하므로).
                 url = _gc_pick_image(r, img_map, store_idx)
                 body.append(_gc_row_html(r, r["_media"],
-                                         img_url=(url if show_img else None), show_img=show_img))
-                recs.append(_gc_row_record(r, r["_media"], img_url=url))
+                                         img_url=(url if show_img else None), show_img=show_img,
+                                         su_fail=bool(_gc_su_fail)))
+                recs.append(_gc_row_record(r, r["_media"], img_url=url, su_fail=bool(_gc_su_fail)))
                 recs[-1]["_ch"] = _tab_of(r) if _multi else label   # ON/OFF 저장할 매체 탭
             # 매체에는 있는데 GA에서 못 찾은 소재를 한 줄로 모은다.
             #
@@ -25975,8 +26280,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                         _m_un["_rule"] = cr_apply_onoff(cr_safe_rule(_row, _m_un, _avg_sp),
                                                         _m_un["_onoff"])
                     body.append(_gc_row_html(_row, _m_un, "gc-unmatched",
-                                             img_url=_url, show_img=show_img))
-                    recs.append(_gc_row_record(_row, _m_un, img_url=_url))
+                                             img_url=_url, show_img=show_img, su_fail=bool(_gc_su_fail)))
+                    recs.append(_gc_row_record(_row, _m_un, img_url=_url, su_fail=bool(_gc_su_fail)))
                     recs[-1]["_ch"] = _tab_of(None, m) if _multi else label
 
             tot_r = rows[[c for c in ("sessions", "signup", "conv", "rev") if c in rows.columns]].sum()
@@ -26016,6 +26321,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     tot_media["cost"] = _sp
             # 회원가입 TOTAL은 채널 성과와 같은 GA 채널 표 값으로(필터 없을 때, 매체가 1:1로 맞는 탭만).
             # 소재 GA 표는 차원이 많아 GA4가 일부를 (other)로 뭉쳐 몇 건씩 모자랐다.
+            _tot_su_fail = bool(_gc_su_fail)      # TOTAL 회원가입이 어느 표에서 왔는지에 따라(리뷰 #10)
             if (seg == GC_SEG_ALL and item == GC_ITEM_ALL and detail_target == GC_DETAIL_ALL
                     and manager_campaign == GC_DETAIL_ALL and label in _GC_TAB_MEDIA
                     and not (_gc_kdev and label == KAKAO_MOMENT_CHANNEL)):
@@ -26027,11 +26333,14 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     _su_ch = (_cp_ga_for_gc.get(_GC_TAB_MEDIA[label]) or {}).get("su")
                     if _su_ch is not None:
                         tot_r["signup"] = float(_su_ch)
+                        _tot_su_fail = bool(_gc_su_fail_ch)
                 except Exception:
                     pass
-            sum_html = _gc_row_html(tot_r, tot_media, "fv4-sum-row nosort", show_img=show_img)
+            sum_html = _gc_row_html(tot_r, tot_media, "fv4-sum-row nosort", show_img=show_img,
+                                    su_fail=_tot_su_fail)
             if not _combo:      # 디바이스 TOTAL은 화면 전용 — 엑셀은 PC·MO 시트 그대로
-                export_sheets[label] = [_gc_row_record(tot_r, tot_media, is_total=True)] + recs
+                export_sheets[label] = ([_gc_row_record(tot_r, tot_media, is_total=True, su_fail=_tot_su_fail)]
+                                        + recs)
                 export_views[label] = view_lbl
 
             # 머리글에서 출처를 못 박는다 — 'GA 매출'이라고 적어두면 GA가 준 값으로
@@ -26209,11 +26518,12 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
         if(a==='fold'){t.scrollIntoView({block:'start'});}};
       return more;}
     function apply(){
-      var im=0,ck=0,co=0,su=0,cv=0,rv=0, filt=!!(OF||JFk), shown=0;
+      var im=0,ck=0,co=0,su=0,cv=0,rv=0, filt=!!(OF||JFk), shown=0, suf=false;
       rows().forEach(function(r){var o=onOf(r), k=jcat(jOf(r));
         var show=(!OF||o===OF) && (!JFk||(JFk==='all'?!!k:k===JFk));
         r.style.display=(show&&shown<LIM)?'':'none';
-        if(show){shown++;im+=num(r,13);ck+=num(r,12);co+=num(r,9);su+=num(r,8);cv+=num(r,6);rv+=num(r,5);}});
+        if(show){shown++;im+=num(r,13);ck+=num(r,12);co+=num(r,9);su+=num(r,8);cv+=num(r,6);rv+=num(r,5);
+          var sc=cE(r,8); if(sc&&sc.hasAttribute('data-fail')) suf=true;}});
       (function(){var mb=moreBar(), left=shown-Math.min(shown,LIM);
         var css='height:38px;padding:0 18px;border-radius:10px;border:1.5px solid #D9D3C3;background:#fff;'
           +'font-size:13.5px;font-weight:800;cursor:pointer;font-family:inherit;color:#14181F';
@@ -26245,7 +26555,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
           var set=function(n,x){var c=cE(subr,n); if(c) c.innerHTML=x;};
           set(13,im?fmt(im):'-'); set(12,ck?fmt(ck):'-'); set(11,im?(ck/im*100).toFixed(2)+'%':'-');
           set(10,ck&&co?fmt(co/ck)+'원':'-'); set(9,co?fmt(co)+'원':'-');
-          set(8,fmt(su)); set(7,su&&co?fmt(co/su)+'원':'-'); set(6,fmt(cv));
+          set(8,suf?'\uc218\uc9d1 \uc2e4\ud328':fmt(su)); set(7,(su&&co&&!suf)?fmt(co/su)+'원':'-'); set(6,fmt(cv));
           set(5,rv?fmt(rv)+'원':'0원'); set(4,cv&&rv?fmt(rv/cv)+'원':'-');
           set(3,co?fmt(rv/co*100)+'%':'-'); set(2,''); set(1,'');}}
       Array.prototype.forEach.call(obtn,function(b){b.classList.toggle('on',b.getAttribute('data-of')===OF);});
@@ -27150,6 +27460,22 @@ def render_ga_channel_funnel_page(
     ad_p = bucket_share["광고"] / bucket_total * 100
     org_p = bucket_share["자연유입"] / bucket_total * 100
     etc_p = bucket_share["기타"] / bucket_total * 100
+    # 회원가입을 GA4에서 못 받은 날짜가 이 기간에 있으면 0 대신 '수집 실패'로 보인다(리뷰 #10).
+    # 비교 기간에만 실패가 있으면 숫자는 보이되 증감은 뺀다(틀린 기준과 비교하지 않게).
+    _su_fail_now = ga_signup_fail_in("channel", start, end)
+    _su_fail_prev = ga_signup_fail_in("channel", prev_start, prev_end)
+    if _su_fail_now and is_new:
+        st.warning(_ga_signup_fail_notice(_su_fail_now))
+    if _su_fail_now:
+        _sign_kpi_html = (
+            f'<div class="fv4-kpi-value"><span class="fv4-na">{GA_SIGNUP_FAIL_LABEL}</span></div>'
+            f'<div class="fv4-kpi-sub">가입률 — · 첫구매 {nconv_now:,.0f}건</div>')
+    else:
+        _sign_kpi_html = (
+            f'<div class="fv4-kpi-value">{sign_now:,.0f}'
+            f'{"" if _su_fail_prev else _v4_delta_html(sign_now, sign_prev)}</div>'
+            f'<div class="fv4-kpi-sub">가입률 {(sign_now / new_now * 100) if new_now else 0:.2f}% · '
+            f'첫구매 {nconv_now:,.0f}건</div>')
     st.markdown(
         '<div class="fv4-wrap"><div class="fv4-kpis">'
         f'<div class="fv4-kpi"><div class="fv4-kpi-label">총 방문자</div>'
@@ -27163,9 +27489,7 @@ def render_ga_channel_funnel_page(
         f'<div class="fv4-kpi-sub">전체 방문자의 {axis_ratio:.1f}%</div></div>'
         + (
             f'<div class="fv4-kpi"><div class="fv4-kpi-label">회원가입</div>'
-            f'<div class="fv4-kpi-value">{sign_now:,.0f}{_v4_delta_html(sign_now, sign_prev)}</div>'
-            f'<div class="fv4-kpi-sub">가입률 {(sign_now / new_now * 100) if new_now else 0:.2f}% · '
-            f'첫구매 {nconv_now:,.0f}건</div></div>'
+            + _sign_kpi_html + '</div>'
             if is_new else
             f'<div class="fv4-kpi"><div class="fv4-kpi-label">재구매</div>'
             f'<div class="fv4-kpi-value">{rconv_now:,.0f}{_v4_delta_html(rconv_now, rconv_prev)}</div>'
@@ -27263,7 +27587,8 @@ def render_ga_channel_funnel_page(
             stages = [
                 ("노출", f_imp), ("클릭", f_clk),
                 ("신규 방문", _ex(ad_row["new"] if ad_row is not None else 0, "new")),
-                ("회원가입", _ex(ad_row["signup"] if ad_row is not None else 0, "signup")),
+                ("회원가입", (None if _su_fail_now else
+                          _ex(ad_row["signup"] if ad_row is not None else 0, "signup"))),
                 ("첫구매", _ex(ad_row["new_conv"] if ad_row is not None else 0, "new_conv")),
             ]
             bench = FUNNEL_BENCHMARK_NEW
@@ -27272,6 +27597,9 @@ def render_ga_channel_funnel_page(
                    "노출·클릭이 광고에만 있는 숫자라 <b>이 퍼널은 광고 유입만</b> 봅니다 — "
                    "위 KPI·아래 TOTAL(자연유입·기타 포함)보다 작은 게 정상입니다.")
             head, rowfn = HEAD_NEW, _v4_row_new
+            if _su_fail_now:
+                # 회원가입·가입률·가입 CAC 칸을 '수집 실패'로(리뷰 #10)
+                rowfn = (lambda _n, _r, _c, _x="", _f=_v4_row_new: _f(_n, _r, _c, _x, su_fail=True))
         else:
             stages = [
                 ("재노출", f_imp), ("재클릭", f_clk),
