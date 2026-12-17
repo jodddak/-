@@ -187,6 +187,13 @@ def load_table(client, name: str, since: date | None = None,
         rows.extend(chunk)
         if len(chunk) < PAGE:
             break
+        # 전체 행 수에 이미 닿았으면 멈춘다(v6 검수) — 전체가 정확히 1,000의 배수면 빈 페이지를 한 번 더
+        # 받으러 갔고, 그 요청이 실패하면 2,000/2,000인데도 '부분 데이터'가 됐다.
+        try:
+            if total is not None and len(rows) >= int(total):
+                break
+        except (TypeError, ValueError):
+            pass
         page += 1
     df = pd.DataFrame(rows)
     keys = [c for c in (order_cols or []) if c in df.columns]
@@ -228,11 +235,30 @@ def hold_actions_for_partial(head: str, items: list) -> tuple:
     out = []
     for it in items:
         if it.get("cls") in ("up", "down", "keep"):
+            # 원래 제안 문구(예산 +10% 등)는 싣지 않는다 — 읽는 사람이 그대로 따를 수 있어서(v6 검수)
             out.append({**it, "tag": "판단 보류", "cls": "hold",
-                        "text": "부분 데이터라 판단 보류 — " + str(it.get("text") or "")})
+                        "text": "부분 데이터라 판단 보류 — 받은 데이터가 모자라 증액·감액·유지 제안을 내지 않았습니다."})
         else:
             out.append(it)
     return "부분 데이터라 이번 제안은 판단 보류입니다.", out
+
+
+def notice_mail(weekly: bool, start: date, end: date, why: str) -> tuple:
+    """집계 표를 못 만든 날 보내는 최소 안내 메일 (제목, HTML, 텍스트) — 조용히 안 가지 않게(v6 검수)."""
+    kind = "주간" if weekly else "일별"
+    period = f"{start:%m/%d}~{end:%m/%d}" if weekly else f"{end:%m/%d}"
+    subject = f"[부분 데이터] [STCO {kind} 성과] {period} · 리포트를 만들지 못했습니다"
+    body = (f"{why}\n\n집계 기간 {start} ~ {end}의 데이터를 끝까지 받지 못해 매체별 표와 제안을 만들 수 없었습니다. "
+            "숫자는 싣지 않았습니다. 대시보드에서 확인하시거나, GitHub Actions에서 이 워크플로를 "
+            "Run workflow로 다시 실행하면 새로 받아 보냅니다.")
+    if DASHBOARD_URL:
+        body += f"\n\n대시보드: {DASHBOARD_URL}"
+    import html as _h
+    html = ('<div style="font-family:sans-serif;font-size:14px;line-height:1.6;color:#1E2530">'
+            '<div style="background:#FFF6E0;border:1px solid #F0D79A;border-radius:10px;padding:13px 16px;'
+            'color:#8A6714;font-weight:700">⚠️ 부분 데이터 — 이번 리포트를 만들지 못했습니다</div>'
+            + "".join(f"<p>{_h.escape(x)}</p>" for x in body.split("\n\n")) + "</div>")
+    return subject, html, "⚠️ " + body
 
 
 # ──────────────────────────────────────────────────────────────
@@ -900,7 +926,33 @@ def main():
     ga_daily = load_table(client, "ga_channel_daily", since,
                           ["report_date", "source_medium", "user_type"])
     master = load_table(client, "media_master", None, ["media"])   # 기본키 정렬(리뷰 #12)
+    ga_creative = load_table(client, "ga_creative_daily", since,
+                             ["report_date", "source_medium", "campaign", "creative", "user_type"])
 
+    # ── 표를 끝까지 못 받았는가(부분 데이터) — 집계가 비어 끝나는 경로보다 **먼저** 본다(v6 검수) ──
+    # 예약 실행이고 마감(한국 12시) 전이면 이번엔 보내지 않고 다음 시도에 맡긴다. 마감 후거나 손으로
+    # 돌린 경우엔 보낸다: 집계를 만들 수 있으면 [부분 데이터] 리포트, 못 만들면 최소 안내 메일.
+    part_note = partial_note()
+    kst_hour = (datetime.utcnow() + timedelta(hours=9)).hour
+    if part_note and wait_for_next_try(args.dedupe, args.dry_run, kst_hour):
+        print(f"[대기] 부분 데이터({', '.join(sorted(PARTIAL_LOADS))}) — 이번엔 보내지 않고 "
+              "다음 예약 시도에서 다시 받습니다.")
+        return
+
+    def _send_notice(why: str):
+        subj, h, t = notice_mail(weekly, start, end, why)
+        if args.dry_run:
+            print(subj)
+            print()
+            print(t)
+            return
+        send_mail(subj, h, t)
+        mark_sent(client, log_key, subj)
+        print(f"발송 완료(안내): {subj} → {', '.join(MAIL_TO)}")
+
+    if master.empty and part_note:
+        _send_notice(part_note)
+        return
     if master.empty:
         raise SystemExit(
             "media_master 표가 비어 있습니다.\n"
@@ -913,8 +965,6 @@ def main():
         if c not in master.columns:
             master[c] = "" if c != "sort_order" else 100
 
-    ga_creative = load_table(client, "ga_creative_daily", since,
-                             ["report_date", "source_medium", "campaign", "creative", "user_type"])
     if use_dashboard_rules(ga_creative):
         ga_daily = apply_ga_exclusions(ga_daily)
         try:
@@ -929,9 +979,18 @@ def main():
 
     df = build_rows(ad_spend, ga_daily, master, start, end)
     if df.empty:
-        print(f"[알림] {start}~{end} 에 집계할 데이터가 없습니다. 메일을 보내지 않습니다.\n"
-              "       (대시보드에서 그 기간에 데이터가 있는지 확인해주세요)")
-        return
+        if part_note:
+            # 최근 날짜가 잘려 집계가 비었다 — 조용히 끝내지 않고 안내 메일을 보낸다(v6 검수)
+            _send_notice(part_note)
+            return
+        # 부분 데이터는 아닌데 집계가 비었다(동기화가 통째로 안 된 날 등). 예약 실행 마감 전이면 다음 시도에 맡기고,
+        # 그 밖에는 워크플로를 실패로 끝내 Actions·알림에 드러나게 한다(조용히 안 가는 경로 없앰, v6 검수).
+        if wait_for_next_try(args.dedupe, args.dry_run, kst_hour):
+            print(f"[대기] {start}~{end} 에 집계할 데이터가 아직 없습니다. 다음 예약 시도에서 다시 확인합니다.")
+            return
+        print(f"[오류] {start}~{end} 에 집계할 데이터가 없습니다. 메일을 보내지 않습니다.\n"
+              "       (대시보드에서 그 기간에 데이터가 있는지 확인해주세요)", file=sys.stderr)
+        raise SystemExit(1)
 
     # ── 데이터가 아직 안 들어왔는가 ──────────────────────────
     # GA 행이 집계 기간에 하나도 없으면 '성과가 0'이 아니라 '아직 안 받아온 것'이다.
@@ -954,17 +1013,6 @@ def main():
         missing_note = ("⚠️ 이 기간 GA 데이터(구매·매출)가 아직 수집되지 않았습니다 — 아래 숫자는 "
                         "미완성입니다. 대시보드를 한 번 열면 받아오고, 그 뒤 Actions에서 "
                         "Run workflow로 다시 보내면 됩니다.")
-
-    # ── 표를 끝까지 못 받았는가(부분 데이터) — 미수집과 같은 2단계 ──────────────
-    # 예약 실행이고 마감(한국 12시) 전이면 이번엔 보내지 않고 다음 시도에 맡긴다. 마감 후거나 손으로
-    # 돌린 경우엔 보내되 제목에 [부분 데이터], 본문 맨 위에 표·행 수를 적고 제안은 판단 보류로 낮춘다.
-    part_note = partial_note()
-    if part_note:
-        kst_hour = (datetime.utcnow() + timedelta(hours=9)).hour
-        if wait_for_next_try(args.dedupe, args.dry_run, kst_hour):
-            print(f"[대기] 부분 데이터({', '.join(sorted(PARTIAL_LOADS))}) — 이번엔 보내지 않고 "
-                  "다음 예약 시도에서 다시 받습니다.")
-            return
 
     prev = totals(build_rows(ad_spend, ga_daily, master, p_start, p_end))
     series = daily_series(ad_spend, ga_daily, master, start, end) if weekly else None

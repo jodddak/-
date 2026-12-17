@@ -1691,6 +1691,13 @@ def _load_table_raw(name: str) -> pd.DataFrame:
 
     page = 1
     while True:
+        # 전체 행 수에 이미 닿았으면 더 받지 않는다(v6 검수, 아침 메일과 같은 구멍) — 전체가 1,000의 배수면
+        # 빈 페이지를 한 번 더 받으러 갔고, 그 요청이 실패하면 다 받았는데도 '부분 데이터'가 됐다.
+        try:
+            if total and len(rows) >= int(total):
+                break
+        except (TypeError, ValueError):
+            pass
         try:
             _, chunk = _load_page(client, table_name, page, since, name)
         except Exception:
@@ -4430,6 +4437,15 @@ def roas_txt(v, fmt: str = ",.0f", suffix: str = "%") -> str:
         return f"{float(v):{fmt}}{suffix}"
     except (TypeError, ValueError):
         return ROAS_NA_TEXT
+
+
+def roas_na_for_excel(df: pd.DataFrame) -> pd.DataFrame:
+    """숫자 그대로 내보내는 엑셀에서도 ROAS·GA-ROAS 계산 불가(NaN)는 빈칸이 아니라 '—'로(v6 검수)."""
+    out = df.copy()
+    for c in ("roas", "ga_roas"):
+        if c in out.columns:
+            out[c] = out[c].astype(object).where(pd.notna(out[c]), ROAS_NA_TEXT)
+    return out
 
 
 def add_kpis(df: pd.DataFrame) -> pd.DataFrame:
@@ -7905,7 +7921,7 @@ def render_targeting_performance_page(audience: pd.DataFrame, creatives_fallback
             render_html_table(korify(pd.concat([total_new, show_new], ignore_index=True)))
             st.download_button(
                 "⬇️ 엑셀 다운로드 (신규 타겟팅 매체)",
-                data=to_excel_bytes(korify(new_ordered[TARGETING_CORE_COLS])),
+                data=to_excel_bytes(korify(roas_na_for_excel(new_ordered[TARGETING_CORE_COLS]))),
                 file_name="targeting_new.xlsx",
             )
 
@@ -7932,7 +7948,7 @@ def render_targeting_performance_page(audience: pd.DataFrame, creatives_fallback
             retarget_all = pd.concat([retarget_own_df, retarget_store_df], ignore_index=True)
             st.download_button(
                 "⬇️ 엑셀 다운로드 (리타겟팅 매체, 자사몰+네이버 스토어)",
-                data=to_excel_bytes(korify(retarget_all[["channel"] + TARGETING_CORE_COLS[1:]])),
+                data=to_excel_bytes(korify(roas_na_for_excel(retarget_all[["channel"] + TARGETING_CORE_COLS[1:]]))),
                 file_name="targeting_retarget.xlsx",
             )
 
@@ -8633,12 +8649,14 @@ def ga_signup_fail_text(dates, limit: int = 6) -> str:
 # 지금은 sign_up이 0건이라 문제없지만, 누가 GTM에서 sign_up을 켜면 같은 가입을 두 번 셀 수 있다.
 # 그래서 기간 안에 설정된 이벤트가 둘 이상 찍히면 '확인 필요'를 띄운다(서로 다른 가입 경로일 수도 있어 확정이 아님).
 @st.cache_data(ttl=21600, show_spinner=False)
-def _ga4_signup_event_counts(start: date, end: date) -> dict:
-    """기간의 설정된 회원가입 이벤트별 건수 {이벤트명: 건수}. 조회 실패는 예외로 올린다(6시간 캐시에 안 남게)."""
+def _ga4_signup_event_counts(start: date, end: date, events: tuple = ()) -> dict:
+    """기간의 설정된 회원가입 이벤트별 건수 {이벤트명: 건수}. events(설정값)를 캐시 키에 넣어 설정을 바꾸면
+    바로 다시 받는다. GA 연결이 없거나 조회가 실패하면 **예외**로 올린다 — 빈 결과가 6시간 캐시에 남아
+    경고가 늦게 뜨지 않게(v6 검수)."""
     client, err = get_ga4_client()
     prop = _ga4_property_id()
     if client is None or not prop:
-        return {}
+        raise RuntimeError(err or "GA4 연결 없음")
     from google.analytics.data_v1beta.types import DateRange, Dimension, Metric, RunReportRequest
     resp = client.run_report(RunReportRequest(
         property=f"properties/{prop}", date_ranges=[DateRange(start_date=str(start), end_date=str(end))],
@@ -8649,11 +8667,13 @@ def _ga4_signup_event_counts(start: date, end: date) -> dict:
 
 def ga_signup_double_fire(start, end) -> list:
     """설정된 회원가입 이벤트 중 둘 이상이 이 기간에 찍혔으면 [(이벤트명, 건수), ...], 아니면 []."""
-    evs = _ga4_signup_events()
+    evs = list(dict.fromkeys(_ga4_signup_events()))     # Secrets에 같은 이름을 두 번 적어도 한 번만(오탐 방지)
     if len(evs) < 2 or start is None or end is None:
         return []
     try:
-        counts = _ga4_signup_event_counts(pd.Timestamp(start).date(), pd.Timestamp(end).date())
+        if get_ga4_client()[0] is None or not _ga4_property_id():
+            return []                                     # GA 미연결 — 확인할 게 없다(경고 로그도 안 남김)
+        counts = _ga4_signup_event_counts(pd.Timestamp(start).date(), pd.Timestamp(end).date(), tuple(evs))
     except Exception as e:
         logger.warning("회원가입 이벤트별 건수 조회 실패(이중 발화 확인 건너뜀): %s", str(e)[:160])
         return []
@@ -28494,7 +28514,7 @@ def render_ops_comment_monthly(monthly: pd.DataFrame, heading: str = "#### 💬 
     if prev is not None:
         prev_label = f"{prev['report_month'].year}년 {prev['report_month'].month}월"
         d_garoas = cur_garoas - prev.get("ga_roas", 0)
-        trend_down = d_garoas < 0
+        trend_down = None if pd.isna(d_garoas) else bool(d_garoas < 0)   # 계산 불가면 추세 미정(v6 검수)
         body.append(_ops_driver_sentence(cur, prev, cur_label, prev_label, roas_col="ga_roas", roas_label="GA-ROAS"))
         if channels is not None and not channels.empty and "report_month" in channels.columns:
             ch = channels.copy()
@@ -28514,12 +28534,18 @@ def render_ops_comment_monthly(monthly: pd.DataFrame, heading: str = "#### 💬 
     if body:
         st.markdown(" ".join(body), unsafe_allow_html=True)
 
-    if status == "목표 미달":
+    if pd.isna(cur_garoas):
+        body_next = ("이번 달은 광고비가 잡히지 않아(미연동·정액 상품 등) GA-ROAS를 계산할 수 없어 목표·추세 판단을 "
+                     "보류합니다. 광고비 연동부터 확인하세요.")
+    elif status == "목표 미달":
         if trend_down:
             body_next = (
                 "목표 미달에 하락세까지 겹쳤습니다. 이번 달 남은 기간엔 ②매체별·③소재별 코멘트를 먼저 "
                 "확인해 원인(매체/소재/타겟팅)을 좁히고, 다음 달 예산 조정 여부를 결정하는 것을 권장합니다."
             )
+        elif trend_down is None and prev is not None:
+            body_next = ("목표 미달입니다. 지난달 GA-ROAS를 계산할 수 없어(광고비 없음) 추세는 판단하지 않았습니다 — "
+                         "②매체별·③소재별 코멘트로 원인을 먼저 좁혀보세요.")
         else:
             body_next = (
                 "목표 미달이지만 반등 조짐이 있어, 이번 달은 매체·소재 단위 원인 점검만 진행하고 "
@@ -28554,13 +28580,14 @@ def render_ops_comment_weekly(
     cur_roas = cur.get("roas", 0)
     status = _ops_kpi_status(cur_roas)
 
-    st.markdown(f"**{cur_label} 자체 ROAS {cur_roas:,.0f}%로 {status}** (KPI {OPS_KPI_ROAS_LOW}~{OPS_KPI_ROAS_HIGH}%, GA 비교는 월별 코멘트 참고)")
+    st.markdown(f"**{cur_label} 자체 ROAS {roas_txt(cur_roas)}로 {status}** (KPI {OPS_KPI_ROAS_LOW}~{OPS_KPI_ROAS_HIGH}%, GA 비교는 월별 코멘트 참고)")
 
     trend_down = None
     if prev is not None:
         prev_label = f"{prev['week_start']:%Y-%m-%d}~{prev['week_end']:%Y-%m-%d}"
         d_roas = cur_roas - prev.get("roas", 0)
-        trend_down = d_roas < 0
+        # 이번 주나 전주 ROAS가 계산 불가(광고비 0·매출>0)면 추세를 정하지 않는다(v6 검수)
+        trend_down = None if pd.isna(d_roas) else bool(d_roas < 0)
         st.markdown(
             _ops_driver_sentence(
                 cur, prev, _short_week_label(cur), _short_week_label(prev), roas_col="roas", roas_label="ROAS"
@@ -28598,7 +28625,13 @@ def render_ops_comment_weekly(
         elif channels_weekly is not None and channels_weekly.empty:
             st.caption("※ 매체별 주간 데이터가 아직 없습니다 — 매체별 코멘트는 전체 합산 기준으로만 표시됩니다.")
 
-    if trend_down is None:
+    if pd.isna(cur_roas):
+        next_action = ("이번 주는 광고비가 잡히지 않아(미연동·정액 상품 등) ROAS를 계산할 수 없어 목표·추세 판단을 "
+                       "보류합니다. 광고비 연동부터 확인하세요.")
+    elif trend_down is None and prev is not None:
+        next_action = ("전주 ROAS를 계산할 수 없어(광고비 없음) 추세 판단은 보류합니다. 다음 주 데이터와 비교해 "
+                       "판단하세요.")
+    elif trend_down is None:
         next_action = "아직 비교할 전주 데이터가 없어 다음 주 데이터가 쌓이면 추세를 판단할 수 있습니다."
     elif status == "목표 미달" and trend_down:
         next_action = "목표 미달+하락세가 겹쳤습니다. 이번 주 안에 소재/타겟팅을 먼저 점검하고, 다음 주에도 개선이 없으면 예산 축소를 검토하세요."
