@@ -11924,6 +11924,7 @@ def save_ad_creative(df: pd.DataFrame, source_file: str) -> int:
     화면이 빈다. 이름은 못 보여도 숫자는 들어와야 하므로, 실패하면 campaign을 빼고
     다시 저장하고 무엇을 하면 되는지 한 번만 알려준다.
     """
+    _nk_pre = 0     # 옛 저장 방식으로 합치기 **전에** 센 키 빈 행 수(합치면 groupby가 먼저 버려서 0이 된다)
     if df is not None and not df.empty:
         df = df.copy()
         if "adset" not in df.columns:
@@ -11979,10 +11980,13 @@ def save_ad_creative(df: pd.DataFrame, source_file: str) -> int:
                 "캠페인별 소재 저장 실패: ad_creative_daily의 adset 열과 "
                 "날짜·매체·소재·출처·adset 고유키를 확인해주세요. "
                 "캠페인을 합치는 옛 저장 방식으로는 대체하지 않았습니다.")
+        # 옛 저장 방식(레거시) 경로 — 합치기(_ad_creative_collapse)의 groupby가 키 빈 행을 먼저 버리므로
+        # 합치기 전에 원래 df로 센다. 안 그러면 빠진 줄이 있어도 0으로 세어 옛 행을 지웠다(2026-12-17 v2 검수).
+        _nk_pre = _null_key_count(df, AD_CREATIVE_KEY)
         df = _ad_creative_collapse(df.drop(columns=["adset"]))
     _stamp0 = datetime.utcnow().isoformat()
     _SAVE_WARNINGS.pop("ad_creative_daily", None)
-    _nk0 = _null_key_count(df, AD_CREATIVE_KEY)
+    _nk0 = max(_nk_pre, _null_key_count(df, AD_CREATIVE_KEY))
     n = save_table("ad_creative_daily", df, AD_CREATIVE_KEY, source_file)
     if n and _nk0:
         _save_creative_prune_skipped(n, _nk0)

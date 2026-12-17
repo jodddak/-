@@ -248,6 +248,30 @@ class P1PruneBypass(unittest.TestCase):
         self.assertEqual(calls, [1])                                 # 깨끗하면 예전처럼 정리
         self.assertIsNone(app._SAVE_WARNINGS.get("ad_creative_daily"))
 
+    def test_save_ad_creative_legacy_path_skips_purge_on_null_keys(self):
+        # 옛 저장 방식(DB에 adset 열이 없을 때): 합치기 전에 키 빈 행을 세어야 한다(v2 검수 재현 케이스)
+        calls = []
+        legacy_cols = pd.DataFrame(columns=["report_date", "channel", "creative", "source",
+                                            "impressions", "clicks", "cost_incl_vat"])
+        df = pd.DataFrame([
+            {"report_date": "2026-12-01", "channel": "메타", "creative": "a", "source": "meta_api",
+             "adset": "", "impressions": 10, "clicks": 1, "cost_incl_vat": 1.0},
+            {"report_date": "2026-12-01", "channel": "메타", "creative": None, "source": "meta_api",
+             "adset": "", "impressions": 20, "clicks": 2, "cost_incl_vat": 2.0}])
+        app.st.session_state.pop("ad_creative_no_adset", None)
+        try:
+            with _Patch(app, load_table=lambda n: legacy_cols if n == "ad_creative_daily" else pd.DataFrame(),
+                        _purge_stale_creative=lambda *a, **k: calls.append(1)):
+                n = app.save_ad_creative(df, "test")
+                self.assertEqual(n, 1)                                   # 키 있는 줄만 저장
+                self.assertEqual(calls, [])                              # 옛 행 정리 안 함
+                self.assertIn("키가 빈 행 1개", app._SAVE_WARNINGS.get("ad_creative_daily", ""))
+                n2 = app.save_ad_creative(df.dropna(), "test")           # 깨끗하면 예전처럼 정리
+            self.assertEqual((n2, calls), (1, [1]))
+            self.assertIsNone(app._SAVE_WARNINGS.get("ad_creative_daily"))
+        finally:
+            app.st.session_state.pop("ad_creative_no_adset", None)
+
     def test_topup_partial_is_failure(self):
         y = self.y
         ch = pd.DataFrame([{"report_date": str(y), "source_medium": "m / cpc", "conversions": 5}])
