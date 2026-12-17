@@ -489,3 +489,172 @@ class V3Residues(unittest.TestCase):
             app._flash_render()                                          # 다음 실행(rerun 뒤)
         self.assertEqual(shown, [("success", "저장 완료! 1행"), ("warning", "키가 빈 행 1개 경고")])
         self.assertIsNone(app.st.session_state.get("_flash_notes"))      # 한 번만 보인다
+
+
+# ── v4 검수 수정 3건 + 권장 3건 ───────────────────────────────────────
+class _FakeMailLog:
+    """mail_log 한 줄 저장소. read_fail/write_fail로 읽기·쓰기 실패를 흉내 낸다."""
+
+    def __init__(self, subject=None):
+        self.subject, self.read_fail, self.write_fail, self.writes = subject, False, 0, []
+
+    def table(self, name):
+        return _MLQ(self)
+
+
+class _MLQ:
+    def __init__(self, db):
+        self.db, self.op, self.row = db, None, None
+
+    def select(self, *a, **k):
+        self.op = "select"
+        return self
+
+    def eq(self, *a):
+        return self
+
+    def limit(self, *a):
+        return self
+
+    def upsert(self, row, on_conflict=None):
+        self.op, self.row = "upsert", row
+        return self
+
+    def execute(self):
+        class R:
+            pass
+        r = R()
+        if self.op == "select":
+            if self.db.read_fail:
+                raise RuntimeError("read timeout (테스트)")
+            r.data = [{"subject": self.db.subject}] if self.db.subject is not None else []
+            return r
+        self.db.writes.append(self.row["subject"])
+        if self.db.write_fail > 0:
+            self.db.write_fail -= 1
+            raise RuntimeError("write timeout (테스트)")
+        self.db.subject = self.row["subject"]
+        r.data = [self.row]
+        return r
+
+
+class V4Fixes(unittest.TestCase):
+    def setUp(self):
+        _reset_fail_box()
+        box = app._ga_signup_fail_box()
+        box["pending"].clear()
+        app._load_table_raw.clear()
+        app._load_partial_state().clear()
+
+    tearDown = setUp
+
+    def _df(self, err):
+        df = pd.DataFrame([{"signups": 0}])
+        df.attrs["signup_error"] = err
+        return df
+
+    def _rec(self, db, err, d0, d1):
+        with _Patch(app, get_supabase_client=lambda: db):
+            return app._ga_signup_record("channel", self._df(err), d0, d1)
+
+    def _fail_in(self, db, a, b):
+        app._ga_signup_fail_cached.clear()
+        with _Patch(app, get_supabase_client=lambda: db):
+            return app.ga_signup_fail_in("channel", a, b)
+
+    # 1) 쓰기가 한 번 실패해도 다음 기록 때 같은 결과면 다시 쓴다
+    def test_write_failure_is_retried(self):
+        db = _FakeMailLog()
+        db.write_fail = 1
+        d = date(2026, 12, 3)
+        self._rec(db, "quota", d, d)
+        self.assertIsNone(db.subject)                                   # 첫 쓰기 실패
+        self.assertTrue(app._ga_signup_fail_box()["dirty"]["channel"])
+        self.assertEqual(self._fail_in(db, d, d), [d])                  # 화면은 그동안도 실패로 보임
+        self._rec(db, "quota", d, d)                                    # 같은 결과로 다시 기록
+        self.assertEqual(db.subject, "2026-12-03")                      # 이번엔 표에 남음
+        self.assertFalse(app._ga_signup_fail_box()["dirty"]["channel"])
+        _reset_fail_box()                                               # '재시작' — 메모리 비움
+        app._ga_signup_fail_box()["pending"].clear()
+        self.assertEqual(self._fail_in(db, d, d), [d])                  # 표 기록으로 계속 실패 표시
+
+    # 2) 표를 못 읽으면 쓰지 않는다(옛 실패 날짜 보존), 읽히면 그때 합쳐 쓴다
+    def test_read_failure_does_not_overwrite(self):
+        db = _FakeMailLog(subject="2026-11-01~2026-11-02")
+        db.read_fail = True
+        self._rec(db, None, date(2026, 12, 3), date(2026, 12, 3))       # 성공 기록(지울 것)
+        self._rec(db, "quota", date(2026, 12, 5), date(2026, 12, 5))    # 실패 기록(더할 것)
+        self.assertEqual(db.writes, [])                                 # 못 읽는 동안엔 한 번도 안 씀
+        self.assertEqual(db.subject, "2026-11-01~2026-11-02")           # 옛 날짜 그대로
+        self.assertTrue(app._ga_signup_fail_box()["dirty"]["channel"])
+        db.read_fail = False
+        self._rec(db, None, date(2026, 12, 7), date(2026, 12, 7))
+        self.assertEqual(db.subject, "2026-11-01~2026-11-02,2026-12-05")  # 옛 날짜 + 밀린 변경분
+
+    # 3) 첫 페이지가 짧아도 전체 행 수와 맞춰본다
+    def test_short_first_page_is_verified(self):
+        db = _FakeDB(_ga_rows(900))
+        db.total = lambda name: 950                                     # count는 950인데 900행만 옴
+        with _Patch(app, get_supabase_client=lambda: db), mock.patch("time.sleep", lambda *_: None):
+            app._load_table_raw.clear()
+            df = app._load_table_uncached("ga_channel_daily")
+        self.assertEqual(len(df), 900)
+        self.assertEqual(app._load_partial_state()["ga_channel_daily"]["total"], 950)
+        self.assertIn(app.LOAD_PARTIAL_LABEL, app.load_partial_badge_html())
+        ok = _FakeDB(_ga_rows(900))                                     # 정상(짧은 표)은 그대로
+        app._load_partial_state().clear()
+        with _Patch(app, get_supabase_client=lambda: ok):
+            app._load_table_raw.clear()
+            self.assertEqual(len(app._load_table_uncached("ga_channel_daily")), 900)
+        self.assertEqual(app.load_partial_badge_html(), "")
+
+    # 권장 a) 정렬 실패 폴백은 경고를 남긴다
+    def test_order_fallback_warns(self):
+        db = _FakeDB(_ga_rows(10))
+        orig = db.table
+
+        def _table(name):
+            q = orig(name)
+            _o = q.order
+
+            def _order(col):
+                raise RuntimeError("column does not exist (테스트)")
+            q.order = _order
+            return q
+        db.table = _table
+        with _Patch(app, get_supabase_client=lambda: db), self.assertLogs("stco", level="WARNING") as cm:
+            app._load_table_raw.clear()
+            df = app._load_table_uncached("ga_channel_daily")
+        self.assertEqual(len(df), 10)
+        self.assertTrue(any("정렬 없이" in m for m in cm.output))
+
+    # 권장 b) 퍼널 판정 근거의 가입 문구
+    def test_funnel_reason_signup(self):
+        self.assertEqual(app._v4_signup_reason(4, 100000.0), " · 가입 4명 (가입 CAC 25,000원)")
+        self.assertEqual(app._v4_signup_reason(0, 100000.0), "")
+        r = app._v4_signup_reason(0, 100000.0, su_fail=True)
+        self.assertIn(FAIL, r)
+        self.assertNotIn("0명", r)
+
+    # 권장 c) 부분 적재는 90초 동안 다시 통째로 받지 않는다(배지는 그대로), 캐시 비우면 바로 다시
+    def test_partial_negative_cache(self):
+        calls = []
+        db = _FakeDB(_ga_rows(2500), fail_lo=1000)
+        _page = db.page
+
+        def _counting(name, lo, hi):
+            calls.append(lo)
+            return _page(name, lo, hi)
+        db.page = _counting
+        with _Patch(app, get_supabase_client=lambda: db), mock.patch("time.sleep", lambda *_: None):
+            app._load_table_raw.clear()
+            a = app._load_table_uncached("ga_channel_daily")
+            n1 = len(calls)
+            app._load_partial_state().clear()
+            b = app._load_table_uncached("ga_channel_daily")          # 다음 화면
+            self.assertEqual(len(calls), n1)                           # 저장소를 다시 안 부름
+            self.assertEqual(len(a), len(b))
+            self.assertIn(app.LOAD_PARTIAL_LABEL, app.load_partial_badge_html())
+            app._load_table_raw.clear("ga_channel_daily")              # 동기화 끝·새로고침
+            app._load_table_uncached("ga_channel_daily")
+            self.assertGreater(len(calls), n1)                         # 바로 다시 받음

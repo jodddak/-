@@ -1631,6 +1631,9 @@ def _load_table_raw(name: str) -> pd.DataFrame:
                 first = _load_query(client, table_name, name + "#fb", since, count="exact") \
                     .range(0, LOAD_PAGE_SIZE - 1).execute()
                 name = name + "#fb"
+                # 정렬을 바꿔 받았다는 사실을 남긴다(v4 검수 — 조용한 폴백 금지)
+                logger.warning("적재: '%s' 기본키 정렬 조회 실패 → 옛 정렬(adset 제외)로 받음: %s",
+                               table_name, str(_e)[:160])
             except Exception:
                 first = None
     if first is None:
@@ -1639,6 +1642,8 @@ def _load_table_raw(name: str) -> pd.DataFrame:
             first = _load_query(client, table_name, "__noorder__", since, count="exact") \
                 .range(0, LOAD_PAGE_SIZE - 1).execute()
             name = "__noorder__"
+            logger.warning("적재: '%s' 정렬 조회 실패 → 정렬 없이 받음(1,000행이 넘으면 페이지 경계가 "
+                           "흔들릴 수 있음): %s", table_name, str(e_first)[:160])
         except Exception:
             # 테이블이 아직 Supabase에 없는 경우(예: 신규 테이블 미생성) 등 API 에러가 나면
             # 앱 전체가 죽지 않도록 빈 데이터로 취급하고 안내만 띄운다.
@@ -1649,7 +1654,9 @@ def _load_table_raw(name: str) -> pd.DataFrame:
     rows = list(first.data or [])
     total = getattr(first, "count", None)
     if len(rows) < LOAD_PAGE_SIZE:
-        return pd.DataFrame(rows)
+        # 한 페이지로 끝나도 전체 행 수와 맞춰본다(v4 검수 3번) — count가 더 큰데 짧게 왔으면
+        # 부분 데이터를 완전한 것처럼 1시간 캐시하던 구멍. 모자라면 _IncompleteLoad.
+        return _load_verify(base_name, name, rows, total)
 
     if total:
         n_pages = (int(total) + LOAD_PAGE_SIZE - 1) // LOAD_PAGE_SIZE
@@ -1746,6 +1753,42 @@ def _lt_memo_reset():
 
 # ── 부분 데이터 배지(리뷰 #12) ── 이번 실행(rerun)에서 끝까지 못 받은 표. 사이드바에 배지로 모아 보인다.
 LOAD_PARTIAL_LABEL = "부분 데이터"
+# 끝까지 못 받은 표는 캐시에 안 남기므로, 그대로 두면 화면을 다시 그릴 때마다(모든 사용자가) 표 전체를
+# 다시 받는다 — 저장소가 버벅일 때 재조회가 몰려 더 나빠진다(v4 검수). 받은 만큼을 잠깐(90초) 들고 있다가
+# 그동안은 그걸 '부분 데이터'로 보여주고, 지나면 다시 받는다. 캐시 비우기·동기화 끝나면 바로 다시 받는다.
+LOAD_PARTIAL_RETRY_SEC = 90
+
+
+@st.cache_resource(show_spinner=False)
+def _load_partial_box() -> dict:
+    import threading as _th
+    return {"lock": _th.Lock(), "hit": {}}      # 표 이름 → (받은 시각, _IncompleteLoad)
+
+
+def _load_partial_recent(name: str):
+    """LOAD_PARTIAL_RETRY_SEC 안에 부분 적재된 같은 표가 있으면 그 _IncompleteLoad, 없으면 None."""
+    box = _load_partial_box()
+    with box["lock"]:
+        hit = box["hit"].get(name)
+        if hit and time.time() - hit[0] < LOAD_PARTIAL_RETRY_SEC:
+            return hit[1]
+        box["hit"].pop(name, None)
+    return None
+
+
+def _load_partial_remember(name: str, e) -> None:
+    box = _load_partial_box()
+    with box["lock"]:
+        box["hit"][name] = (time.time(), e)
+
+
+def _load_partial_forget(name=None) -> None:
+    box = _load_partial_box()
+    with box["lock"]:
+        if name is None:
+            box["hit"].clear()
+        else:
+            box["hit"].pop(name, None)
 
 
 def _load_partial_state() -> dict:
@@ -1805,7 +1848,10 @@ def _load_table_uncached(name: str) -> pd.DataFrame:
     메일까지 여러 곳이라, 화면마다 따로 걸면 어디 하나는 반드시 빠진다.
     (실제로 캠페인 이름으로만 거르던 때 소재별 표에 '모션프리수트 140,074원'이 남았다.)
     """
+    _neg = _load_partial_recent(name)
     try:
+        if _neg is not None:
+            raise _neg               # 방금 부분 적재된 표 — 90초 동안은 다시 통째로 받지 않는다
         try:
             df = _load_table_raw(name)
         except _LoadFailed:
@@ -1819,6 +1865,8 @@ def _load_table_uncached(name: str) -> pd.DataFrame:
         except Exception:
             pass
     except _IncompleteLoad as e:
+        if e is not _neg:
+            _load_partial_remember(name, e)
         df = pd.DataFrame(e.rows)
         _load_partial_mark(name, len(e.rows), e.total, getattr(e, "dup", 0))
         try:
@@ -1869,6 +1917,11 @@ def _wrap_clear(obj):
 
         def _clr(*a, **k):
             _lt_memo_reset()
+            # 캐시를 비우면(새로고침·동기화 끝) 부분 적재로 잠깐 들고 있던 것도 버리고 바로 다시 받는다
+            try:
+                _load_partial_forget(a[0] if (a and isinstance(a[0], str)) else None)
+            except Exception:
+                pass
             return _orig(*a, **k)
         _clr._lt_wrapped = True
         obj.clear = _clr
@@ -8415,9 +8468,12 @@ GA_SIGNUP_FAIL_KINDS = ("channel", "creative")
 @st.cache_resource(show_spinner=False)
 def _ga_signup_fail_box() -> dict:
     import threading as _th
-    # mem: 종류별 실패 날짜(ISO 문자열) · dirty: 이 프로세스에서 표에 못 남긴 변경이 있음(메모리를 믿는다)
-    # live: 저장하지 않는 '오늘' 미리보기에서 회원가입 조회가 실패한 날짜 {종류: {ISO날짜: 시각}}
-    return {"lock": _th.Lock(), "mem": {}, "dirty": {}, "live": {}}
+    # mem: 종류별 실패 날짜(ISO 문자열) — 표를 못 읽을 때 화면이 쓰는 마지막으로 아는 값
+    # pending: 표에 아직 못 남긴 변경분 {종류: {"add": 실패로 바꿀 날짜, "del": 성공으로 지울 날짜}}
+    #   (v4 검수) 쓰기·읽기가 실패해도 변경분만 들고 있다가, 다음에 표를 읽고 쓰는 데 성공하면 반영한다.
+    #   표를 못 읽은 채로 메모리 전체를 덮어쓰면 표에 있던 옛 실패 날짜가 지워졌다.
+    # dirty: 표에 못 남긴 변경분이 있음 · live: 저장하지 않는 '오늘' 미리보기의 회원가입 조회 실패 {종류: {ISO날짜: 시각}}
+    return {"lock": _th.Lock(), "mem": {}, "pending": {}, "dirty": {}, "live": {}}
 
 
 def _ga_signup_ranges_str(dates) -> str:
@@ -8473,20 +8529,17 @@ def _ga_signup_fail_cached(kind: str):
 
 
 def ga_signup_failed_dates(kind: str) -> frozenset:
-    """회원가입을 못 받아 0으로 저장된 날짜들(date). 표 기록이 기준이고, 이 프로세스에서 표에 못 남긴
-    변경이 있거나 표를 못 읽으면 메모리 기록을 쓴다."""
+    """회원가입을 못 받아 0으로 저장된 날짜들(date). 표 기록(5분 캐시) 위에 이 프로세스가 아직 표에
+    못 남긴 변경분(pending)을 얹는다. 표를 못 읽으면 마지막으로 아는 메모리 값을 쓴다."""
     box = _ga_signup_fail_box()
+    try:
+        got = _ga_signup_fail_cached(kind)
+    except Exception:
+        got = None
     with box["lock"]:
-        dirty = bool(box["dirty"].get(kind))
-        mem = set(box["mem"].get(kind) or ())
-    if not dirty:
-        try:
-            got = _ga_signup_fail_cached(kind)
-        except Exception:
-            got = None
-        if got is not None:
-            mem = set(got)
-    with box["lock"]:
+        mem = set(got) if got is not None else set(box["mem"].get(kind) or ())
+        pend = box["pending"].get(kind) or {}
+        mem = (mem - set(pend.get("del") or ())) | set(pend.get("add") or ())
         _now = time.time()
         mem |= {d for d, t in (box["live"].get(kind) or {}).items() if _now - t < 900}
     out = set()
@@ -8561,26 +8614,46 @@ def _ga_signup_record(kind: str, df, start, end):
         d += timedelta(days=1)
     box = _ga_signup_fail_box()
     with box["lock"]:
-        base = None if box["dirty"].get(kind) else _ga_signup_fail_read(kind)
+        # 이번 결과를 '변경분'으로 쌓는다 — 같은 날짜는 마지막 결과가 이긴다
+        pend = box["pending"].setdefault(kind, {"add": set(), "del": set()})
+        if err:
+            pend["add"] |= span
+            pend["del"] -= span
+        else:
+            pend["del"] |= span
+            pend["add"] -= span
+        client = get_supabase_client()
+        base = _ga_signup_fail_read(kind) if client is not None else None
         if base is None:
-            base = set(box["mem"].get(kind) or ())
-        new = (base | span) if err else (base - span)
-        changed = new != base
-        box["mem"][kind] = new
-        if changed:
-            client = get_supabase_client()
-            ok = False
-            if client is not None:
+            # 표를 못 읽었다(또는 저장소 없는 로컬 모드) — 표의 옛 실패 날짜를 덮어쓰지 않도록 **쓰지 않고**
+            # 변경분만 들고 있는다. 다음 기록 때 표를 읽는 데 성공하면 그때 합쳐 쓴다(v4 검수 2번).
+            mem = set(box["mem"].get(kind) or ())
+            box["mem"][kind] = (mem - pend["del"]) | pend["add"]
+            if client is None:
+                box["pending"][kind] = {"add": set(), "del": set()}   # 로컬 모드는 메모리가 곧 저장소
+                box["dirty"][kind] = False
+            else:
+                box["dirty"][kind] = True
+        else:
+            new = (base - pend["del"]) | pend["add"]
+            box["mem"][kind] = new
+            ok = True
+            # 표와 달라졌거나, 앞서 못 쓴 변경분이 남아 있으면 쓴다(v4 검수 1번 — 한 번 실패한 쓰기를 다시 시도)
+            if new != base or box["dirty"].get(kind):
                 try:
                     client.table(TABLES.get("mail_log", "mail_log")).upsert(
                         {"report_key": f"ga_signup_fail:{kind}",
                          "subject": _ga_signup_ranges_str(new) or "-"},
                         on_conflict="report_key").execute()
-                    ok = True
                 except Exception as ex:
-                    logger.warning("회원가입 수집 기록(%s) 남기기 실패 — 이 프로세스 메모리로 대신: %s",
+                    ok = False
+                    logger.warning("회원가입 수집 기록(%s) 남기기 실패 — 다음 기록 때 다시 씁니다: %s",
                                    kind, str(ex)[:160])
-            box["dirty"][kind] = not ok
+            if ok:
+                box["pending"][kind] = {"add": set(), "del": set()}
+                box["dirty"][kind] = False
+            else:
+                box["dirty"][kind] = True
             try:
                 _ga_signup_fail_cached.clear()
             except Exception:
@@ -10503,6 +10576,16 @@ def _v4_row_new(name, r, cost, extra_cls="", su_fail=False):
         f'<td data-v="{cac_sign if cac_sign else -1:.0f}">{n(cac_sign)}</td>'
         f'<td data-v="{cac_buy if cac_buy else -1:.0f}">{n(cac_buy)}</td>'
         f'<td data-v="{roas if roas else -1:.2f}">{roas_txt}</td>')
+
+
+def _v4_signup_reason(signup, cost: float, su_fail: bool = False) -> str:
+    """퍼널 '판정 근거 보기'의 가입 문구. 회원가입을 GA4에서 못 받은 기간이면 0명·CAC 대신
+    '수집 실패'(v4 검수). 가입이 0이면 예전처럼 아무것도 안 붙인다."""
+    if su_fail:
+        return f" · 가입 {GA_SIGNUP_FAIL_LABEL} (가입 CAC —)"
+    if signup:
+        return f" · 가입 {signup:,.0f}명 (가입 CAC {cost / signup:,.0f}원)"
+    return ""
 
 
 def _v4_row_ret(name, r, cost, extra_cls=""):
@@ -27946,8 +28029,8 @@ def render_ga_channel_funnel_page(
                     f"광고비 {cost:,.0f}원, {kind} 매출 {rev:,.0f}원, "
                     f"{'신규' if is_new else '재방문'} {base:,.0f}명 → {kind} {conv:,.0f}건"
                 )
-                if is_new and m.get("signup", 0):
-                    reason += f" · 가입 {m['signup']:,.0f}명 (가입 CAC {cost / m['signup']:,.0f}원)"
+                if is_new:
+                    reason += _v4_signup_reason(m.get("signup", 0), cost, bool(_su_fail_now))
                 if conv:
                     reason += f" · {kind} CAC {cost / conv:,.0f}원"
                 _src = str(sp.get("source", "") or "")
