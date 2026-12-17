@@ -31,13 +31,14 @@ class T2Escape(unittest.TestCase):
         self.assertNotIn('<img', h); self.assertNotIn('<b>', h)
         self.assertIn('&lt;img', h)
     def test_comment_escape(self):
-        rows = pd.DataFrame({"_cost": [200000.0, 200000.0], "_roas": [500.0, 50.0], "conv": [5, 0],
-                             "_name": ["<img src=x onerror=1>", "b<script>"], "clicks": [100, 100]})
-        try:
-            h = app._gc_comment(rows, "메타", 200.0)
-        except Exception:
-            h = ""
+        # 예외를 삼키지 않는다 — 함수가 깨지면 빈 문자열로 '통과'하던 문제(2026-12-17 재검수)
+        rows = pd.DataFrame({"_cost": [200000.0, 200000.0, 150000.0], "_roas": [500.0, 50.0, 300.0],
+                             "conv": [5, 0, 3], "_name": ["<img src=x onerror=1>", "b<script>", "c"],
+                             "clicks": [100, 100, 90]})
+        h = app._gc_comment(rows, "메타", 200.0)
+        self.assertTrue(h)
         self.assertNotIn("<img", h); self.assertNotIn("<script>", h)
+        self.assertIn("&lt;img src=x onerror=1&gt;", h); self.assertIn("b&lt;script&gt;", h)
     def test_row_html(self):
         r = {"key": 'x<script>1</script><span class="gc-sub">a</span>', "sessions": 0, "conv": 0, "rev": 0}
         m = {"impressions": 10, "clicks": 1, "cost": 1000, "_onoff": ("OFF", False, 'why"><script>')}

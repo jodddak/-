@@ -1973,6 +1973,17 @@ def save_table(name: str, df: pd.DataFrame, on_conflict: str, source_file: str):
     return _save_table_impl(name, df, on_conflict, source_file)
 
 
+_SAVE_WARNINGS = {}    # 표별 마지막 '저장은 됐지만 옛 행 정리를 건너뜀' 같은 부분 실패 경고
+
+
+def _null_key_count(df: pd.DataFrame, on_conflict: str) -> int:
+    """upsert 키 열 중 하나라도 비어(None/NaN) 저장에서 빠질 행 수. 빈 문자열('')은 정상 키."""
+    if df is None or df.empty:
+        return 0
+    keys = [c.strip() for c in str(on_conflict).split(",") if c.strip() in df.columns]
+    return int(df[keys].isna().any(axis=1).sum()) if keys else 0
+
+
 def save_then_prune(name: str, df: pd.DataFrame, on_conflict: str, source_file: str,
                     eq: dict = None, gte: dict = None, lte: dict = None) -> tuple:
     """**저장 먼저, 성공한 다음에** 같은 범위(eq·gte·lte)의 옛 행(이번 저장보다 먼저 들어온 것)만 지운다.
@@ -1985,8 +1996,7 @@ def save_then_prune(name: str, df: pd.DataFrame, on_conflict: str, source_file: 
     _SAVE_ERRORS.pop(name, None)
     # 키가 빈 행이 있으면 저장에서 빠진다 — 그 상태로 옛 행을 지우면 빠진 행의 옛 값까지 사라지므로
     # 미리 세어두고, 하나라도 빠지면 정리(삭제)를 하지 않는다(2026-12-16 검수)
-    _keys = [c.strip() for c in on_conflict.split(",") if c.strip() in df.columns]
-    _null_keys = int(df[_keys].isna().any(axis=1).sum()) if _keys else 0
+    _null_keys = _null_key_count(df, on_conflict)
     n = save_table(name, df, on_conflict, source_file)
     if not n:
         return 0, ("저장 실패 — 기존 행은 그대로 둡니다: "
@@ -4625,7 +4635,7 @@ def render_html_table(table: pd.DataFrame, raw: pd.DataFrame = None, raw_label_m
                 raw_val = raw.iloc[raw_idx][sort_col]
                 if pd.notna(raw_val):
                     data_attr = f' data-value="{float(raw_val)}"'
-            cells.append(f'<td{colspan} style="{style}"{data_attr}>{_esc(text, quote=False)}</td>')
+            cells.append(f'<td{colspan} style="{style}"{data_attr}>{_esc(text)}</td>')
         row_class = ' class="stco-total-row"' if is_total else ""
         row_htmls.append(f"<tr{row_class}>{''.join(cells)}</tr>")
         if not is_total:
@@ -4802,7 +4812,7 @@ def render_sortable_creative_table(show: pd.DataFrame, raw: pd.DataFrame, html_c
                 raw_val = raw.iloc[raw_idx][sort_key]
                 if pd.notna(raw_val):
                     data_attr = f' data-value="{float(raw_val)}"'
-            cells.append(f"<td{data_attr}>{text if c in html_cols else _esc(text, quote=False)}</td>")
+            cells.append(f"<td{data_attr}>{text if c in html_cols else _esc(text)}</td>")
         row_class = ' class="stco-total-row"' if is_total else ""
         row_htmls.append(f"<tr{row_class}>{''.join(cells)}</tr>")
         if not is_total:
@@ -6826,6 +6836,7 @@ def _render_creative_table(fc: pd.DataFrame, channel_name: str = None):
     st.caption(f"계정 평균 ROAS(선택 기간): {account_avg_roas:,.0f}% · 광고비 {MIN_SPEND:,}원 미만은 표본 부족으로 판단 보류 처리")
 
     if channel_name:
+        _chn = _esc(channel_name)     # 매체명·소재명은 외부 값 — HTML로 나가는 문장에 넣기 전에 이스케이프
         judged = agg[agg["판정"] != "판단 보류(표본 부족)"]
         n_good = int((judged["판정"] == "우수").sum())
         n_mid = int((judged["판정"] == "평균 수준").sum())
@@ -6835,10 +6846,10 @@ def _render_creative_table(fc: pd.DataFrame, channel_name: str = None):
             best = judged.loc[judged["roas"].idxmax()]
             worst = judged.loc[judged["roas"].idxmin()]
             lines = [
-                f"{channel_name} 소재 {len(judged)}개 중 우수 {n_good}개 · 평균 수준 {n_mid}개 · 부진 {n_bad}개입니다"
+                f"{_chn} 소재 {len(judged)}개 중 우수 {n_good}개 · 평균 수준 {n_mid}개 · 부진 {n_bad}개입니다"
                 + (f" (표본 부족 {n_hold}개는 판단 보류)." if n_hold else "."),
-                f"<b>{best['creative']}</b>가 광고비 {best['cost_incl_vat']:,.0f}원으로 ROAS {best['roas']:,.0f}%를 기록해 가장 우수했고, "
-                f"<b>{worst['creative']}</b>는 광고비 {worst['cost_incl_vat']:,.0f}원 대비 ROAS {worst['roas']:,.0f}%로 "
+                f"<b>{_esc(best['creative'])}</b>가 광고비 {best['cost_incl_vat']:,.0f}원으로 ROAS {best['roas']:,.0f}%를 기록해 가장 우수했고, "
+                f"<b>{_esc(worst['creative'])}</b>는 광고비 {worst['cost_incl_vat']:,.0f}원 대비 ROAS {worst['roas']:,.0f}%로 "
                 f"계정 평균({account_avg_roas:,.0f}%) 대비 크게 낮아 가장 부진했습니다.",
             ]
             if n_bad:
@@ -6846,7 +6857,7 @@ def _render_creative_table(fc: pd.DataFrame, channel_name: str = None):
             st.markdown("<br>".join(lines), unsafe_allow_html=True)
         elif len(judged) == 1:
             st.markdown(
-                f"{channel_name}은 판단 가능한(표본 충분) 소재가 <b>{judged.iloc[0]['creative']}</b> 1개뿐이라, "
+                f"{_chn}은 판단 가능한(표본 충분) 소재가 <b>{_esc(judged.iloc[0]['creative'])}</b> 1개뿐이라, "
                 "우수/부진 비교는 소재가 더 쌓이면 확인하겠습니다.",
                 unsafe_allow_html=True,
             )
@@ -8758,22 +8769,18 @@ def sync_ga4_creative_daily(existing: pd.DataFrame, channel_map: dict, force_ful
         return 0, start, end, "GA4에서 받아온 소재 데이터가 0행입니다"
     # **먼저 저장하고, 저장이 성공한 다음에** 이 구간의 옛 행(이번 저장보다 먼저 들어온 것)만 지운다.
     # 예전엔 지우고 저장했는데, 저장이 실패하면 그 구간 소재 GA가 통째로 비어버렸다(2026-10-19).
-    _stamp = datetime.utcnow().isoformat()
-    n = save_table("ga_creative_daily", df,
-                   "report_date,source_medium,campaign,creative,user_type", "GA4 API")
+    # 공용 save_then_prune을 쓴다(2026-12-17 재검수) — 키가 빈 행이 하나라도 빠지면 옛 행을 지우지 않고,
+    # 옛 행 정리 실패도 삼키지 않고 오류로 돌려준다(sync_log에 성공으로 남지 않게).
+    n, _perr = save_then_prune("ga_creative_daily", df,
+                               "report_date,source_medium,campaign,creative,user_type", "GA4 API",
+                               gte={"report_date": start}, lte={"report_date": end})
     if not n:
         return 0, start, end, (
             "GA4에서 데이터는 받았지만 저장에 실패했습니다 — "
             + (_SAVE_ERRORS.get("ga_creative_daily") or "ga_creative_daily 테이블 확인 필요")
         )
-    try:
-        _cl = get_supabase_client()
-        if _cl is not None:
-            (_cl.table(TABLES["ga_creative_daily"]).delete()
-             .gte("report_date", str(start)).lte("report_date", str(end))
-             .lt("uploaded_at", _stamp).execute())
-    except Exception:
-        pass
+    if _perr:
+        return n, start, end, _perr
     if _deep:
         _ga4_deep_mark("creative")
     return n, start, end, None
@@ -10016,11 +10023,11 @@ def _v4_actions_html(media, spend_map, is_new, start, end) -> str:
     down.sort(key=lambda x: (x[1] < CP_SMALL_SAMPLE_SPEND, (x[5] or 0)))
 
     if up and down:
-        head = f"<b>{up[0][0]}</b>를 늘리고 <b>{down[0][0]}</b>를 줄이세요."
+        head = f"<b>{_esc(up[0][0])}</b>를 늘리고 <b>{_esc(down[0][0])}</b>를 줄이세요."
     elif up:
-        head = f"<b>{up[0][0]}</b>에 예산을 더 태울 여지가 있습니다."
+        head = f"<b>{_esc(up[0][0])}</b>에 예산을 더 태울 여지가 있습니다."
     elif down:
-        head = f"<b>{down[0][0]}</b>를 손봐야 합니다."
+        head = f"<b>{_esc(down[0][0])}</b>를 손봐야 합니다."
     elif keep:
         head = "지금은 손댈 매체가 없습니다."
     else:
@@ -10039,7 +10046,7 @@ def _v4_actions_html(media, spend_map, is_new, start, end) -> str:
         roas_s = f'{roas:,.0f}%' if roas else '—'
         small = ('  <span class="cp-tag hold">표본 작음</span>'
                  if 0 < cost < CP_SMALL_SAMPLE_SPEND else '')
-        return (f'<li><span class="cp-tag {cls}">{tag}</span> <b>{ch}</b>{small} — '
+        return (f'<li><span class="cp-tag {cls}">{tag}</span> <b>{_esc(ch)}</b>{small} — '
                 f'{axis} ROAS {roas_s} · 집행 \u20a9{cost:,.0f}<br>'
                 f'<span class="cp-rec-det">{detail} → {act}</span></li>')
 
@@ -10055,13 +10062,13 @@ def _v4_actions_html(media, spend_map, is_new, start, end) -> str:
     for r in keep:
         items.append(li(r, "유지", "keep", "현 수준 유지"))
     for ch, cost, rev, conv, base, roas in hold:
-        items.append(f'<li><span class="cp-tag hold">판단 보류</span> <b>{ch}</b> — '
+        items.append(f'<li><span class="cp-tag hold">판단 보류</span> <b>{_esc(ch)}</b> — '
                      f'집행 \u20a9{cost:,.0f} — 판단할 만한 금액이 아닙니다<br>'
                      f'<span class="cp-rec-det">{CP_MIN_SPEND_FOR_JUDGE:,}원은 넘어야 합니다</span></li>')
     for ch, cost, rev, conv, base, roas in skip:
         why = (f'매출 \u20a9{rev:,.0f}은 잡히는데 광고비가 없어 ROAS 계산 불가'
                if cost <= 0 else '판단 근거 부족')
-        items.append(f'<li><span class="cp-tag skip">판단 제외</span> <b>{ch}</b> — '
+        items.append(f'<li><span class="cp-tag skip">판단 제외</span> <b>{_esc(ch)}</b> — '
                      f'<span class="cp-rec-det">{why}</span></li>')
 
     return (
@@ -11897,6 +11904,18 @@ def _purge_stale_creative(df: pd.DataFrame, stamp: str):
             pass
 
 
+def _save_creative_prune_skipped(n: int, null_rows: int) -> None:
+    """소재 실적 저장에서 키 빈 행이 빠져 옛 행 정리를 건너뛴 것을 남긴다(화면이면 사이드바 경고도)."""
+    msg = (f"소재 실적 {n:,}행은 저장했지만 키가 빈 행 {null_rows}개가 빠져 옛 행은 지우지 않았습니다"
+           f"(옛 값이 남아 숫자가 겹칠 수 있음) — 원본 파일·응답을 확인해주세요")
+    _SAVE_WARNINGS["ad_creative_daily"] = msg
+    logger.warning("save_ad_creative: %s", msg)
+    try:
+        st.sidebar.warning(msg)
+    except Exception:
+        pass
+
+
 def save_ad_creative(df: pd.DataFrame, source_file: str) -> int:
     """ad_creative_daily 저장. **campaign 열이 아직 없는 DB도 견딘다.**
 
@@ -11918,8 +11937,14 @@ def save_ad_creative(df: pd.DataFrame, source_file: str) -> int:
         # 표가 비어 열 목록을 못 읽었으면(_cols 비어 있음) 새 방식부터 시도한다
         _ready = ("adset" in _cols or not _cols) and not st.session_state.get("ad_creative_no_adset")
         _stamp = datetime.utcnow().isoformat()
+        _SAVE_WARNINGS.pop("ad_creative_daily", None)
         if _ready:
+            _nk = _null_key_count(df, AD_CREATIVE_KEY_ADSET)
             n = save_table("ad_creative_daily", df, AD_CREATIVE_KEY_ADSET, source_file)
+            if n and _nk:
+                # 키가 빈 행이 빠진 채로 옛 행을 지우면 빠진 소재의 옛 실적까지 사라진다 — 정리 안 함(2026-12-17 재검수)
+                _save_creative_prune_skipped(n, _nk)
+                return n
             if n:
                 _purge_stale_creative(df, _stamp)
                 # 광고세트별로 새로 받은 매체·날짜는, 예전에 합쳐서 저장해둔 줄(adset='')을
@@ -11935,8 +11960,11 @@ def save_ad_creative(df: pd.DataFrame, source_file: str) -> int:
                                  .eq("channel", _ch).eq("adset", "")
                                  .gte("report_date", str(_d.min()))
                                  .lte("report_date", str(_d.max())).execute())
-                    except Exception:
-                        pass
+                    except Exception as _e:
+                        _SAVE_WARNINGS["ad_creative_daily"] = (
+                            f"새 소재 실적 {n:,}행은 저장했지만 예전 합친 줄(adset='') 정리에 실패했습니다"
+                            f"(같은 날 실적이 겹칠 수 있음): {str(_e)[:120]}")
+                        logger.exception("save_ad_creative adset='' 정리 실패")
                 return n
             # 저장 실패 한 번으로 세션 내내 옛 방식으로 바꾸지 않는다 — 열이 정말 없을 때만.
             if "adset" in _cols:
@@ -11953,7 +11981,12 @@ def save_ad_creative(df: pd.DataFrame, source_file: str) -> int:
                 "캠페인을 합치는 옛 저장 방식으로는 대체하지 않았습니다.")
         df = _ad_creative_collapse(df.drop(columns=["adset"]))
     _stamp0 = datetime.utcnow().isoformat()
+    _SAVE_WARNINGS.pop("ad_creative_daily", None)
+    _nk0 = _null_key_count(df, AD_CREATIVE_KEY)
     n = save_table("ad_creative_daily", df, AD_CREATIVE_KEY, source_file)
+    if n and _nk0:
+        _save_creative_prune_skipped(n, _nk0)
+        return n
     if n:
         _purge_stale_creative(df, _stamp0)
     if n or "campaign" not in getattr(df, "columns", []):
@@ -13300,8 +13333,11 @@ def sync_ad_creative(existing: pd.DataFrame, only=None, unlimited: bool = False,
             continue
         saved[label] = n
         total += n
+        _w = _SAVE_WARNINGS.get("ad_creative_daily")
+        if _w:                       # 저장은 됐지만 옛 행 정리를 못 함 — 성공(✅)으로 보이지 않게
+            errors[label] = _w[:250]
         if progress:
-            progress(f"✅ {label} {n:,}행")
+            progress((f"⚠️ {label} {n:,}행 — {_w[:120]}") if _w else f"✅ {label} {n:,}행")
     return total, saved, errors
 
 
@@ -13820,6 +13856,10 @@ def _auto_topup_ga_creative(days: int = 4) -> str:
     그러면 채널 성과 하위 줄에 '소재 GA 집계 대기'가 생기고 소재별 성과 TOTAL이 채널 성과보다
     작게 보인다. 최근 며칠만 날짜별 구매 수를 비교해서 모자란 날을 새로 받는다.
     프로세스당 30분에 한 번, 같은 날짜는 하루 3번까지만 시도한다(GA가 아직 처리 중이면 또 모자랄 수 있어서)."""
+    # 뷰어 세션은 동기화를 못 띄운다(_bg_start). 그런데 아래 30분 스로틀은 **프로세스 전체** 공용이라,
+    # 뷰어가 먼저 찍으면 마스터의 보충까지 30분 밀린다 — 스로틀을 만지기 전에 돌려보낸다(2026-12-17 재검수).
+    if _au_write_blocked():
+        return ""
     box = _ga_topup_box()
     import time as _t
     if _t.time() - box["at"] < 1800:
@@ -13857,7 +13897,7 @@ def _auto_topup_ga_creative_work(box: dict, days: int = 4) -> str:
         utm_map = load_table("utm_channel_map")
         cmap = (build_utm_channel_lookup(utm_map, include_extra=False)
                 if utm_map is not None and not utm_map.empty else {})
-        fixed = []
+        fixed, failed = [], []
         for d in sorted(short):
             box["tries"][str(d)] = box["tries"].get(str(d), 0) + 1
             df = fetch_ga4_creative_daily(d, d, cmap)
@@ -13870,14 +13910,23 @@ def _auto_topup_ga_creative_work(box: dict, days: int = 4) -> str:
                                         "report_date,source_medium,campaign,creative,user_type",
                                         "GA4 소재 보충", gte={"report_date": d}, lte={"report_date": d})
             if not _n:
-                continue                       # 저장 실패 — 옛 행 그대로, 성공으로 세지 않는다
+                # 저장 실패 — 옛 행 그대로, 성공으로 세지 않는다
+                failed.append(f"{d:%m/%d} 저장 실패({str(_perr or '')[:60]})")
+                continue
+            if _perr:
+                # 저장은 됐지만 옛 행 정리를 건너뜀/실패 — 부분 실패로 남긴다(2026-12-17 재검수)
+                failed.append(f"{d:%m/%d} {str(_perr)[:80]}")
             fixed.append(f"{d:%m/%d}")
-        if fixed:
+        if fixed or failed:
             try:
                 _load_table_raw.clear("ga_creative_daily")
             except Exception:
                 pass
-            return "소재 GA 보충: " + ", ".join(fixed)
+            out = ("소재 GA 보충: " + ", ".join(fixed)) if fixed else "소재 GA 보충"
+            if failed:
+                # '실패'가 들어가야 동기화 기록(sync_log)·안내에 성공으로 남지 않는다
+                out += " · 일부 실패 — " + " / ".join(failed)
+            return out
     except Exception as e:
         return f"소재 GA 보충 실패 — {str(e)[:120]}"
     return ""
@@ -15253,14 +15302,16 @@ def _cp_split_compare(subs, what):
     tot = sum(p[1] for p in parts) or 1.0
     big = max(parts, key=lambda x: x[1])
     gap = (hi[3] >= lo[3] * CP_SPLIT_GAP) if lo[3] > 0 else hi[3] > 0
+    # 하위 줄 이름(기기·타겟·크리테오 묶음명)은 외부 값 — 문장에 넣을 때만 이스케이프(비교에는 원래 값)
+    _h, _l, _b = _esc(hi[0]), _esc(lo[0]), _esc(big[0])
     if gap:
-        txt = (f'{what} <b>{hi[0]} {hi[3]:,.0f}%</b> &gt; {lo[0]} {lo[3]:,.0f}%')
+        txt = (f'{what} <b>{_h} {hi[3]:,.0f}%</b> &gt; {_l} {lo[3]:,.0f}%')
     else:
-        txt = f'{what} {hi[0]} {hi[3]:,.0f}% ≈ {lo[0]} {lo[3]:,.0f}% (비슷)'
-    txt += f' <span style="color:#6B7A3A">· 광고비 {big[0]} {big[1] / tot * 100:.0f}%</span>'
+        txt = f'{what} {_h} {hi[3]:,.0f}% ≈ {_l} {lo[3]:,.0f}% (비슷)'
+    txt += f' <span style="color:#6B7A3A">· 광고비 {_b} {big[1] / tot * 100:.0f}%</span>'
     warn = ""
     if gap and lo[3] < OPS_KPI_ROAS_LOW:
-        warn = f'{_ko_josa(lo[0], ("은", "는"))} 목표 하단({OPS_KPI_ROAS_LOW:.0f}%) 미달'
+        warn = f'{_esc(_ko_josa(lo[0], ("은", "는")))} 목표 하단({OPS_KPI_ROAS_LOW:.0f}%) 미달'
     # 신규 vs 리타겟 — 리타겟이 높은 건 당연하다(이미 방문한 사람). 신규를 ROAS로만 깎으면
     # 리타겟 모수가 마른다. 그래서 '옮겨라' 대신 '리타겟 여유분 테스트 / 신규는 점검'으로 말한다.
     nr = gap and {hi[0], lo[0]} >= {"신규"} and any("리타" in x for x in (hi[0], lo[0])) and "리타" in hi[0]
@@ -15310,14 +15361,14 @@ def _cp_recommendations(df: pd.DataFrame, start: date, end: date,
 
     # 헤드라인
     if up and down:
-        head = (f"<b>{up[0][0]}</b>를 늘리고 <b>{down[0][0]}</b>를 줄이세요.")
-        sub = (f"{up[0][0]} ROAS {up[0][2]:,.0f}% (목표 상단 {OPS_KPI_ROAS_HIGH:.0f}% 초과) · "
-               f"{down[0][0]} ROAS {down[0][2]:,.0f}% (목표 하단 {OPS_KPI_ROAS_LOW:.0f}% 미달)")
+        head = (f"<b>{_esc(up[0][0])}</b>를 늘리고 <b>{_esc(down[0][0])}</b>를 줄이세요.")
+        sub = (f"{_esc(up[0][0])} ROAS {up[0][2]:,.0f}% (목표 상단 {OPS_KPI_ROAS_HIGH:.0f}% 초과) · "
+               f"{_esc(down[0][0])} ROAS {down[0][2]:,.0f}% (목표 하단 {OPS_KPI_ROAS_LOW:.0f}% 미달)")
     elif up:
-        head = f"<b>{up[0][0]}</b>에 예산을 더 태울 여지가 있습니다."
+        head = f"<b>{_esc(up[0][0])}</b>에 예산을 더 태울 여지가 있습니다."
         sub = f"ROAS {up[0][2]:,.0f}%로 목표 상단({OPS_KPI_ROAS_HIGH:.0f}%)을 넘었습니다."
     elif down:
-        head = f"<b>{down[0][0]}</b>를 손봐야 합니다."
+        head = f"<b>{_esc(down[0][0])}</b>를 손봐야 합니다."
         sub = f"ROAS {down[0][2]:,.0f}%로 목표 하단({OPS_KPI_ROAS_LOW:.0f}%)에 못 미칩니다."
     elif keep:
         head = "지금은 손댈 매체가 없습니다."
@@ -15343,17 +15394,17 @@ def _cp_recommendations(df: pd.DataFrame, start: date, end: date,
         if kind == "up":
             tag, cls = "증액 검토", "up"
             act = (f"예산 <b>+{CP_STEP*100:.0f}%</b> (일 +{daily:,.0f}원)"
-                   + (f" — <b>{'·'.join(wins)}</b> 쪽에 먼저 태우세요" if wins else "")
+                   + (f" — <b>{'·'.join(_esc(w) for w in wins)}</b> 쪽에 먼저 태우세요" if wins else "")
                    + " · 48시간 관찰")
         elif kind == "down":
             tag, cls = "감액·점검", "down"
             act = (f"예산 <b>-{CP_STEP*100:.0f}%</b> (기간 기준 -{move:,.0f}원)"
-                   + (f" — <b>{'·'.join(loses)}</b>부터 줄이세요" if loses else " 또는 소재·타겟 점검 먼저"))
+                   + (f" — <b>{'·'.join(_esc(x) for x in loses)}</b>부터 줄이세요" if loses else " 또는 소재·타겟 점검 먼저"))
         else:
             tag, cls = "유지", "keep"
             _acts = []
             for x in mv:
-                _acts.append(f"총액은 유지하고 <b>{x['lo']} → {_ko_josa(x['hi'], ('으로', '로'))}</b> 비중 옮겨보기")
+                _acts.append(f"총액은 유지하고 <b>{_esc(x['lo'])} → {_esc(_ko_josa(x['hi'], ('으로', '로')))}</b> 비중 옮겨보기")
             if nr:
                 _acts.append("리타겟 노출 여유가 있으면 <b>리타겟 +10%</b> 테스트"
                              + (" · 신규는 소재·타겟 점검" if nr["warn"] else
@@ -15370,7 +15421,7 @@ def _cp_recommendations(df: pd.DataFrame, start: date, end: date,
             note += " · ⚠️ " + ", ".join(warns)
         if heavy:
             note += " · 효율 낮은 쪽에 광고비가 더 많이 쓰이는 중"
-        return (f'<li><span class="cp-tag {cls}">{tag}</span> <b>{m}</b>{small} — '
+        return (f'<li><span class="cp-tag {cls}">{tag}</span> <b>{_esc(m)}</b>{small} — '
                 f'ROAS {roas:,.0f}%{ext} · 집행 {cost:,.0f}원'
                 + (f'<div style="font-size:13.5px;color:#33402A;margin:3px 0 0 2px">↳ {detail}{note}</div>' if detail else '')
                 + f'<div style="margin:2px 0 0 2px">→ {act}</div></li>')
@@ -15394,8 +15445,9 @@ def _cp_recommendations(df: pd.DataFrame, start: date, end: date,
         if len(_acc) >= 2:
             _rs = sorted(((k, v[0], v[1] / v[0] * 100) for k, v in _acc.items() if v[0] > 0), key=lambda x: -x[2])
             if len(_rs) >= 2:
-                _ov.append(f'{_lbl} 합산 <b>{_rs[0][0]} {_rs[0][2]:,.0f}%</b> vs {_rs[1][0]} {_rs[1][2]:,.0f}% '
-                           f'(광고비 {_rs[0][0]} {_rs[0][1]:,.0f}원 · {_rs[1][0]} {_rs[1][1]:,.0f}원)')
+                _n0, _n1 = _esc(_rs[0][0]), _esc(_rs[1][0])
+                _ov.append(f'{_lbl} 합산 <b>{_n0} {_rs[0][2]:,.0f}%</b> vs {_n1} {_rs[1][2]:,.0f}% '
+                           f'(광고비 {_n0} {_rs[0][1]:,.0f}원 · {_n1} {_rs[1][1]:,.0f}원)')
     overview = ('<div class="cp-rec-sub" style="background:rgba(255,255,255,.55);border-radius:10px;'
                 'padding:9px 12px;margin-top:-4px">📊 ' + ' &nbsp;|&nbsp; '.join(_ov)
                 + ' <span style="color:#6B7A3A;font-size:12.5px">— PC/MO·신규/리타겟이 나뉘는 매체만 합산</span></div>'
@@ -15410,11 +15462,11 @@ def _cp_recommendations(df: pd.DataFrame, start: date, end: date,
         items.append(line(m, c, r, "keep"))
     for m, c, r in hold:
         rr = "—" if (r is None or pd.isna(r)) else f"{r:,.0f}%"
-        items.append(f'<li><span class="cp-tag hold">판단 보류</span> <b>{m}</b> — '
+        items.append(f'<li><span class="cp-tag hold">판단 보류</span> <b>{_esc(m)}</b> — '
                      f'집행 {c:,.0f}원 — 판단할 만한 금액이 아닙니다 (ROAS {rr}). '
                      f'{CP_MIN_SPEND_FOR_JUDGE:,.0f}원은 넘어야 합니다</li>')
     for m, why in skip:
-        items.append(f'<li><span class="cp-tag skip">판단 제외</span> <b>{m}</b> — {why}</li>')
+        items.append(f'<li><span class="cp-tag skip">판단 제외</span> <b>{_esc(m)}</b> — {why}</li>')
 
     return (
         '<div class="cp-wrap"><div class="cp-rec">'
@@ -16757,6 +16809,71 @@ def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budg
                "쇼핑검색·검색광고: 검색광고 API PC/MO 캠페인(검색광고 매출은 GA4 기기 비중) · 카카오모먼트·그 밖의 GA 매체: GA4 기기(데스크톱=PC, 모바일·태블릿=MO) 비중.")
 
 
+# ── 채널 성과 표 HTML 조각(2026-12-17 재검수: 매체명·구분·하위 줄 이름·토글 라벨 이스케이프) ─────────
+# 매체명은 매체 마스터·대행사 파일·API에서 오는 외부 값이다. 속성(data-*)과 글자 모두 _esc로 감싼다.
+# 브라우저는 속성의 &amp; 등을 풀어서 dataset에 넘기므로 표의 JS(펼치기·정렬·선택)는 원래 이름을 그대로 받는다.
+def _cp_sub_rows_html(parent_name, subs, kind: str = "dev", open_now=None) -> str:
+    """매체 줄 아래 펼쳐지는 PC/MO·신규/리타겟 하위 줄들."""
+    mute = '<span class="cp-mute">—</span>'
+    rows = []
+    _disp = "" if open_now == (parent_name, kind) else "display:none"
+    _pn, _kd = _esc(parent_name), _esc(kind)
+    if not subs:   # 눌러서 계산했는데 나눌 근거가 없을 때 — 아무것도 안 펼쳐지면 고장으로 보인다
+        return (f'<tr class="cp-subrow" data-parent="{_pn}" data-kind="{_kd}" style="{_disp}">'
+                f'<td class="l"></td><td class="l m cp-subname" colspan="13" style="color:#9ca3af">'
+                f'└ 이 기간엔 나눌 근거(캠페인·리포트)가 없습니다</td></tr>')
+    for s in subs:
+        _imp, _clk, _cost = s["노출"], s["클릭"], s["비용"]
+        _ctr = (_clk / _imp * 100) if (_imp and _clk is not None) else None
+        _cpc = (_cost / _clk) if (_clk and _cost is not None) else None
+        fmt_i = lambda v: mute if v is None else _cp_int(v)
+        fmt_w = lambda v: mute if v is None else _cp_won(v)
+        dv = lambda v, p=0: f"{(-1 if v is None else v):.{p}f}"
+        _ctr_v = mute if _ctr is None else f"{_ctr:.2f}%"
+        _roas = s["GA ROAS"]
+        _roas_v = mute if _roas is None else f"{_roas:,.1f}%"
+        _su = s.get("회원가입")
+        _cpsu = (_cost / _su) if (_su and _cost is not None) else None
+        rows.append(
+            f'<tr class="cp-subrow" data-parent="{_pn}" data-kind="{_kd}" style="{_disp}">'
+            f'<td class="l"></td>'
+            f'<td class="l m cp-subname">└ {_esc(s["매체"])}</td>'
+            f'<td data-v="{dv(_imp)}">{fmt_i(_imp)}</td>'
+            f'<td data-v="{dv(_clk)}">{fmt_i(_clk)}</td>'
+            f'<td data-v="{dv(_ctr, 3)}">{_ctr_v}</td>'
+            f'<td data-v="{dv(_cpc)}">{fmt_w(_cpc)}</td>'
+            f'<td data-v="{dv(_cost)}">{fmt_w(_cost)}</td>'
+            f'<td data-v="{dv(s.get("회원가입"))}">{fmt_i(s.get("회원가입"))}</td>'
+            f'<td data-v="{dv(_cpsu)}">{fmt_w(_cpsu)}</td>'
+            f'<td data-v="{dv(s["GA구매"])}">{fmt_i(s["GA구매"])}</td>'
+            f'<td data-v="{dv(s["GA매출"])}">{fmt_w(s["GA매출"])}</td>'
+            f'<td data-v="{dv(_roas, 2)}">{_roas_v}</td>'
+            f'<td>{mute}</td><td>{mute}</td></tr>')
+    return "".join(rows)
+
+
+def _cp_toggle_html(kind: str, lbl: str, on: bool, loaded: bool) -> str:
+    """하위 줄 버튼(▸ PC/MO 보기 등)."""
+    return (f'<span class="cp-tog" data-kind="{_esc(kind)}" data-lbl="{_esc(lbl)}" '
+            f'data-loaded="{"1" if loaded else "0"}">'
+            f'{"▾" if on else "▸"} {_esc(lbl)} {"접기" if on else "보기"}</span>')
+
+
+def _cp_row_head_html(name, scope, basis, tr_cls: str, badge: str, sub_html: str) -> str:
+    """매체 줄의 <tr ...> 여는 태그 + 구분 배지 칸 + 매체명 칸. sub_html(출처·토글)은 이미 만든 HTML."""
+    return (f'<tr data-name="{_esc(name)}" data-scope="{_esc(scope)}" data-basis="{_esc(basis)}"{tr_cls}>'
+            f'<td class="l"><input type="checkbox" class="cp-chk">'
+            f'<span class="cp-badge {_esc(badge)}">{_esc(scope)}</span></td>'
+            f'<td class="l m">{_esc(name)}{sub_html}</td>')
+
+
+def _cp_idle_note_html(names) -> str:
+    """이번 기간 집행 없는 매체(숨김) 안내 줄."""
+    return ('<tr class="cp-idle-note"><td class="l" colspan="14" style="color:#9ca3af;'
+            'font-size:11px;padding:6px 10px">이번 기간 집행 없는 매체 '
+            f'{len(names)}개는 숨김 — {" · ".join(_esc(n) for n in names)} (합계에는 포함)</td></tr>')
+
+
 def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None, budget=None):
     """채널 성과 — 매체별 노출·클릭·광고비(API) × 구매·매출(GA4) × 월예산(채널믹스)."""
     st.markdown(CP_CSS, unsafe_allow_html=True)
@@ -17209,41 +17326,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
         st.caption(f"GFA 외부몰 신규/리타겟 하위 줄을 못 만들었습니다 — {str(_e)[:120]}")
 
     def _sub_rows_html(parent_name, subs, kind="dev"):
-        mute = '<span class="cp-mute">—</span>'
-        rows = []
-        _disp = "" if _open_now == (parent_name, kind) else "display:none"
-        if not subs:   # 눌러서 계산했는데 나눌 근거가 없을 때 — 아무것도 안 펼쳐지면 고장으로 보인다
-            return (f'<tr class="cp-subrow" data-parent="{parent_name}" data-kind="{kind}" style="{_disp}">'
-                    f'<td class="l"></td><td class="l m cp-subname" colspan="13" style="color:#9ca3af">'
-                    f'└ 이 기간엔 나눌 근거(캠페인·리포트)가 없습니다</td></tr>')
-        for s in subs:
-            _imp, _clk, _cost = s["노출"], s["클릭"], s["비용"]
-            _ctr = (_clk / _imp * 100) if (_imp and _clk is not None) else None
-            _cpc = (_cost / _clk) if (_clk and _cost is not None) else None
-            fmt_i = lambda v: mute if v is None else _cp_int(v)
-            fmt_w = lambda v: mute if v is None else _cp_won(v)
-            dv = lambda v, p=0: f"{(-1 if v is None else v):.{p}f}"
-            _ctr_v = mute if _ctr is None else f"{_ctr:.2f}%"
-            _roas = s["GA ROAS"]
-            _roas_v = mute if _roas is None else f"{_roas:,.1f}%"
-            _su = s.get("회원가입")
-            _cpsu = (_cost / _su) if (_su and _cost is not None) else None
-            rows.append(
-                f'<tr class="cp-subrow" data-parent="{parent_name}" data-kind="{kind}" style="{_disp}">'
-                f'<td class="l"></td>'
-                f'<td class="l m cp-subname">└ {s["매체"]}</td>'
-                f'<td data-v="{dv(_imp)}">{fmt_i(_imp)}</td>'
-                f'<td data-v="{dv(_clk)}">{fmt_i(_clk)}</td>'
-                f'<td data-v="{dv(_ctr, 3)}">{_ctr_v}</td>'
-                f'<td data-v="{dv(_cpc)}">{fmt_w(_cpc)}</td>'
-                f'<td data-v="{dv(_cost)}">{fmt_w(_cost)}</td>'
-                f'<td data-v="{dv(s.get("회원가입"))}">{fmt_i(s.get("회원가입"))}</td>'
-                f'<td data-v="{dv(_cpsu)}">{fmt_w(_cpsu)}</td>'
-                f'<td data-v="{dv(s["GA구매"])}">{fmt_i(s["GA구매"])}</td>'
-                f'<td data-v="{dv(s["GA매출"])}">{fmt_w(s["GA매출"])}</td>'
-                f'<td data-v="{dv(_roas, 2)}">{_roas_v}</td>'
-                f'<td>{mute}</td><td>{mute}</td></tr>')
-        return "".join(rows)
+        return _cp_sub_rows_html(parent_name, subs, kind, _open_now)
 
     body = []
     _idle_names = []
@@ -17279,14 +17362,11 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
         # 하위 줄 버튼 — PC/MO 보기 · 신규/리타겟 보기 (누르면 펼침, 다시 누르면 접힘).
         # 아직 계산 안 한 매체는 누르면 그때 계산한다(data-loaded=0).
         def _tg(kind, lbl):
-            _on = _open_now == (_m0, kind)
-            _ld = "1" if (_m0, kind) in _sub_loaded else "0"
-            return (f'<span class="cp-tog" data-kind="{kind}" data-lbl="{lbl}" data-loaded="{_ld}">'
-                    f'{"▾" if _on else "▸"} {lbl} {"접기" if _on else "보기"}</span>')
+            return _cp_toggle_html(kind, lbl, _open_now == (_m0, kind), (_m0, kind) in _sub_loaded)
         _tog = ((_tg("dev", "PC/MO") if (_m0, "dev") in _eligible else "")
                 + (_tg("seg", _seg_btn) if (_m0, "seg") in _eligible else ""))
         # 출처(네이버 API 등)는 매체명 옆에 한 줄로 붙인다 — 두 줄로 쌓으면 표가 쓸데없이 길어진다
-        sub = (f'<span class="cp-src">{src}</span>' if src else "") + \
+        sub = (f'<span class="cp-src">{_esc(src)}</span>' if src else "") + \
               (f'<span class="cp-src">{_tog}</span>' if _tog else "")
         nn = lambda v: -1 if v is None or (isinstance(v, float) and pd.isna(v)) else v
         # 이번 기간 집행 없음(광고비·노출 0, 예산도 없음) — 맨 아래 접힌 묶음으로 숨긴다(합계엔 그대로 포함)
@@ -17297,10 +17377,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
             _idle_names.append(r["매체"])
         _tr_cls = (' class="cp-has-sub"' if _has_sub else "") if not _idle else ' class="cp-idle" style="display:none"'
         body.append(
-            f'<tr data-name="{r["매체"]}" data-scope="{r["구분"]}" data-basis="{r.get("_basis", "")}"{_tr_cls}>'
-            f'<td class="l"><input type="checkbox" class="cp-chk">'
-            f'<span class="cp-badge {badge}">{r["구분"]}</span></td>'
-            f'<td class="l m">{r["매체"]}{sub}</td>'
+            _cp_row_head_html(r["매체"], r["구분"], r.get("_basis", ""), _tr_cls, badge, sub) +
             f'<td data-v="{r["노출"]:.0f}">{_cp_int(r["노출"])}</td>'
             f'<td data-v="{r["클릭"]:.0f}">{_cp_int(r["클릭"])}</td>'
             f'<td data-v="{(_ctr if _ctr is not None else -1):.3f}">{ctr_v}</td>'
@@ -17318,9 +17395,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
         if (_m0, "seg") in _sub_loaded:
             body.append(_sub_rows_html(_m0, _seg_subs.get(_m0) or [], "seg"))
     if _idle_names:
-        body.append('<tr class="cp-idle-note"><td class="l" colspan="14" style="color:#9ca3af;'
-                    'font-size:11px;padding:6px 10px">이번 기간 집행 없는 매체 '
-                    f'{len(_idle_names)}개는 숨김 — {" · ".join(_idle_names)} (합계에는 포함)</td></tr>')
+        body.append(_cp_idle_note_html(_idle_names))
     _perf("성과:합계 전")
     s_cost, s_bud = view["비용"].sum(), view["월예산"].sum()
     s_su = float(view["회원가입"].sum()) if "회원가입" in view.columns else 0.0
@@ -18040,6 +18115,8 @@ BT_MONTH_PLAN = {
                    "카카오톡 플친": 6_600_000, "메타": 15_410_000, "구글": 0, "크리테오": 5_500_000,
                    "애드부스트": 5_500_000, "카카오모먼트": 5_500_000, "법인카드정산": 100_000,
                    "직입점 (네이버 쇼핑검색)": 4_400_000, "직입점 (네이버 GFA)": 4_400_000},
+        # 같은 라벨이 두 구분에 다 있을 때 구분별 값(라벨만 보고 넣으면 양쪽에 들어간다)
+        "scope_budget": {("직입점", "법인카드정산"): 0},   # 외부몰 시트 12월 합계 8,800,000에 법인카드 없음(형 확인 2026-12-17)
         "base_is_budget": {"네이버 GFA", "카카오톡 플친", "크리테오", "애드부스트", "카카오모먼트",
                            "직입점 (네이버 쇼핑검색)", "직입점 (네이버 GFA)"},
         "note": {"직입점 (네이버 쇼핑검색)": "시트 메모: 12/1 5,500,000원",
@@ -18050,9 +18127,42 @@ BT_MONTH_PLAN = {
 }
 
 
+# 이미 만들어진 달 줄 중 잘못 들어간 값 고치기 — 지금 값이 old와 같을 때만 new로 바꾼다
+# (그 사이 화면에서 손으로 고친 값은 건드리지 않는다).
+BT_MONTH_FIXES = [
+    # 12월 줄을 만들 때 라벨만 보고 법인카드정산 10만원을 직입점에도 넣었다 — 외부몰 시트엔 없다(형 확인 2026-12-17)
+    {"ym": (2026, 12), "scope": "직입점", "label": "법인카드정산", "col": "budget", "old": 100_000, "new": 0},
+]
+
+
 @st.cache_resource
 def _bt_plan_box() -> dict:
     return {}
+
+
+def _bt_apply_month_fixes(b: pd.DataFrame) -> bool:
+    """BT_MONTH_FIXES를 적용한다(한 번). 저장했으면 True."""
+    done = _bt_plan_box()
+    rows = []
+    for fx in BT_MONTH_FIXES:
+        key = ("fix", fx["ym"], fx["scope"], fx["label"], fx["col"])
+        if done.get(key):
+            continue
+        yy, mm = fx["ym"]
+        hit = b[(b["year"] == yy) & (b["month"] == mm) & (b["scope"].astype(str) == fx["scope"])
+                & (b["label"].astype(str) == fx["label"])]
+        if hit.empty:
+            continue                      # 그 달 줄이 아직 없으면 다음에(만들 때는 scope_budget이 적용된다)
+        r = hit.iloc[0].to_dict()
+        cur = pd.to_numeric(pd.Series([r.get(fx["col"])]), errors="coerce").iloc[0]
+        if pd.notna(cur) and float(cur) == float(fx["old"]):
+            r[fx["col"]] = fx["new"]
+            r["updated_at"] = str(kst_today())
+            rows.append({c: r.get(c) for c in BT_COLS if c in r} | {"updated_at": r["updated_at"]})
+        done[key] = True
+    if rows and save_table("budget_topup", pd.DataFrame(rows), "scope,label,year,month", "budget_fix"):
+        return True
+    return False
 
 
 def _bt_apply_month_plan(bt: pd.DataFrame) -> bool:
@@ -18067,6 +18177,8 @@ def _bt_apply_month_plan(bt: pd.DataFrame) -> bool:
     for (yy, mm), plan in BT_MONTH_PLAN.items():
         if done.get((yy, mm)) or not b[(b["year"] == yy) & (b["month"] == mm)].empty:
             done[(yy, mm)] = True
+            if _bt_apply_month_fixes(b):
+                changed = True
             continue
         prev = b[(b["year"] * 12 + b["month"]) < (yy * 12 + mm)]
         if prev.empty:
@@ -18076,7 +18188,7 @@ def _bt_apply_month_plan(bt: pd.DataFrame) -> bool:
         rows = []
         for _, r in tmpl.iterrows():
             lbl = str(r["label"])
-            bud = float(plan["budget"].get(lbl, 0))
+            bud = float(plan.get("scope_budget", {}).get((str(r["scope"]), lbl), plan["budget"].get(lbl, 0)))
             rows.append({"scope": r["scope"], "label": lbl, "year": yy, "month": mm,
                          "spend_channel": str(r.get("spend_channel") or ""),
                          "sort_order": r.get("sort_order"), "budget": bud, "charge1": 0, "charge2": 0,
@@ -18140,16 +18252,26 @@ def _br_topup_section(ad_spend: pd.DataFrame, ref: date, end: date, days_left: i
         t_bud = sum(float(r["budget"] or 0) for r, _, _ in recs)
         t_used = sum(u for _, u, _ in recs)
         t_bal = sum(b for _, _, b in recs if b is not None)
-        body.append(f'<tr class="br-sub"><td class="l">{scope}</td><td>{W(t_bud)}</td><td></td><td></td>'
-                    f'<td>{W(t_used)}</td><td>{W(t_bal)}</td>'
-                    f'<td>{W(t_bal / days_left) if days_left else "—"}</td><td></td><td class="l"></td></tr>')
+        # 잔액 기준(base)이 빈 줄은 잔액을 모른다 — 합계 잔액은 base 있는 줄만 더한 **부분합**이라 그렇게 표시한다
+        # (2026-12-17 재검수). 예산·소진이 있는데 base가 빈 줄만 '미입력'으로 센다.
+        _nobase = [str(r["label"]) for r, u, b in recs
+                   if b is None and (float(r["budget"] or 0) > 0 or u > 0)]
+        _part = (f'<div style="font-size:11px;font-weight:600;color:#B0431A;white-space:normal">'
+                 f'부분합 · 잔액 기준 미입력 {len(_nobase)}개 제외</div>') if _nobase else ""
+        body.append(f'<tr class="br-sub"><td class="l">{_html.escape(str(scope))}</td><td>{W(t_bud)}</td><td></td><td></td>'
+                    f'<td>{W(t_used)}</td><td>{W(t_bal)}{_part}</td>'
+                    f'<td>{W(t_bal / days_left) if days_left else "—"}{_part}</td><td></td>'
+                    f'<td class="l" style="font-size:12px;color:#B0431A;white-space:normal;max-width:360px">'
+                    + (("잔액·남은 일예산 합계에서 빠진 매체: " + " · ".join(_html.escape(x) for x in _nobase)
+                        + " — '예산·충전 입력'에서 잔액 기준을 넣으면 합계에 들어갑니다") if _nobase else "")
+                    + '</td></tr>')
         for r, used, bal in recs:
             def _n(v):
                 return '<span class="cp-mute">—</span>' if v is None or pd.isna(v) or float(v) == 0 else W(v)
             dl = (bal / days_left) if (bal is not None and days_left) else None
             low = bal is not None and bal < 0
             body.append(
-                f'<tr><td class="l m"><span class="br-ind">{r["label"]}</span></td>'
+                f'<tr><td class="l m"><span class="br-ind">{_html.escape(str(r["label"]))}</span></td>'
                 f'<td>{_n(r["budget"])}</td><td>{_n(r["charge1"])}</td><td>{_n(r["charge2"])}</td>'
                 f'<td>{W(used) if used else "<span class=cp-mute>—</span>"}</td>'
                 f'<td style="{"color:#B0431A;font-weight:800" if low else ""}">'
@@ -19482,6 +19604,7 @@ def cr_comment_lines(items: list, label: str, tot_cost: float, tot_rev: float) -
 
 def _gc_comment(rows: pd.DataFrame, label: str, avg_roas: float) -> str:
     """소재별 성과 화면과 같은 톤의 자동 코멘트. 표본이 작은 건 판단에서 뺀다."""
+    label = _esc(label)          # 매체·탭 이름도 외부 값 — 문장 전체가 HTML로 나간다
     if rows is None or rows.empty:
         return ""
     d = rows[rows["_cost"] > 0].copy()
@@ -19506,7 +19629,7 @@ def _gc_comment(rows: pd.DataFrame, label: str, avg_roas: float) -> str:
     n_mid = len(judged) - n_good - n_bad
     if len(judged) == 1:
         one = judged.iloc[0]
-        return (f"{label}은 판단 가능한 소재가 <b>{_esc(one['_name'], quote=False)}</b> 1개뿐이라, "
+        return (f"{label}은 판단 가능한 소재가 <b>{_esc(one['_name'])}</b> 1개뿐이라, "
                 "우수/부진 비교는 소재가 더 쌓이면 확인하겠습니다.")
     best = judged.loc[judged["_roas"].idxmax()]
     worst = judged.loc[judged["_roas"].idxmin()]
@@ -19522,13 +19645,13 @@ def _gc_comment(rows: pd.DataFrame, label: str, avg_roas: float) -> str:
                   f"판단 가능한 {len(judged)}개가 모두 ROAS {best['_roas']:,.0f}%로 같습니다.")
     elif n_good == 0:
         # 우수가 하나도 없는데 '가장 우수했고'라고 쓰면 읽는 사람이 오해한다.
-        detail = (f"그중 <b>{_esc(best['_name'], quote=False)}</b>가 ROAS {best['_roas']:,.0f}%로 가장 높지만 "
+        detail = (f"그중 <b>{_esc(best['_name'])}</b>가 ROAS {best['_roas']:,.0f}%로 가장 높지만 "
                   f"목표 하단({OPS_KPI_ROAS_LOW:.0f}%)에는 못 미치고, "
-                  f"<b>{_esc(worst['_name'], quote=False)}</b>가 {worst['_roas']:,.0f}%로 가장 낮습니다.")
+                  f"<b>{_esc(worst['_name'])}</b>가 {worst['_roas']:,.0f}%로 가장 낮습니다.")
     else:
-        detail = (f"<b>{_esc(best['_name'], quote=False)}</b>가 광고비 {best['_cost']:,.0f}원으로 "
+        detail = (f"<b>{_esc(best['_name'])}</b>가 광고비 {best['_cost']:,.0f}원으로 "
                   f"ROAS {best['_roas']:,.0f}%를 기록해 가장 우수했고, "
-                  f"<b>{_esc(worst['_name'], quote=False)}</b>는 광고비 {worst['_cost']:,.0f}원 대비 "
+                  f"<b>{_esc(worst['_name'])}</b>는 광고비 {worst['_cost']:,.0f}원 대비 "
                   f"ROAS {worst['_roas']:,.0f}%로 평균({avg_roas:,.0f}%) 대비 낮아 "
                   "가장 부진했습니다.")
     lines = [head, detail]
@@ -25761,7 +25884,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     export_notes[label] = _lines
                 cmt = ('<div class="gc-cmt">'
                        # 문장에 소재명(대행사 파일·매체 API·UTM에서 온 외부 값)이 들어가므로 이스케이프
-                       + "".join(f"<div>{i}. {_esc(t, quote=False)}</div>" for i, t in enumerate(_lines, 1))
+                       + "".join(f"<div>{i}. {_esc(t)}</div>" for i, t in enumerate(_lines, 1))
                        + "</div>")
                 if _nu_list:
                     import html as _h
@@ -27556,7 +27679,7 @@ def _ops_top_mover_sentence(
         stop_note = "(운영 중지)" if cur_df.loc[cost_driver, cost_col] == 0 and v < 0 else (
             "(신규 집행)" if prev_df.loc[cost_driver, cost_col] == 0 and v > 0 else ""
         )
-        bits.append(f"{cost_driver}에서 광고비가 {abs(v):,.0f}원 {'증가' if v >= 0 else '감소'}{stop_note}한 영향이 컸고")
+        bits.append(f"{_esc(cost_driver)}에서 광고비가 {abs(v):,.0f}원 {'증가' if v >= 0 else '감소'}{stop_note}한 영향이 컸고")
     if len(d_rev) and d_rev.abs().max() > min_abs_rev:
         rev_driver = d_rev.abs().idxmax()
         v = d_rev[rev_driver]
@@ -27564,7 +27687,7 @@ def _ops_top_mover_sentence(
             bits.append(f"같은 곳에서 매출도 {abs(v):,.0f}원 {'증가' if v >= 0 else '감소'}하며 영향을 키웠습니다")
         else:
             connector = "대신 " if bits else ""
-            bits.append(f"{connector}{rev_driver}에서 매출이 {abs(v):,.0f}원 {'증가' if v >= 0 else '감소'}한 영향이 컸습니다")
+            bits.append(f"{connector}{_esc(rev_driver)}에서 매출이 {abs(v):,.0f}원 {'증가' if v >= 0 else '감소'}한 영향이 컸습니다")
     if not bits:
         return ""
     if len(bits) == 1:
@@ -27610,7 +27733,7 @@ def _ops_channel_efficiency_driver_sentence(
         bits.append(f"객단가가 {abs(best_stats['d_aov']):,.0f}원 {'상승' if best_stats['d_aov'] >= 0 else '하락'}")
     eff = ", ".join(bits) if bits else "효율 지표가 개선"
     verb = "오른" if best_d_roas >= 0 else "내린"
-    return f"이 중 {best_k}에서 {eff}하며 ROAS가 {abs(best_d_roas):.0f}%p {verb} 것이 전체 ROAS 변동의 주요 요인으로 보입니다."
+    return f"이 중 {_esc(best_k)}에서 {eff}하며 ROAS가 {abs(best_d_roas):.0f}%p {verb} 것이 전체 ROAS 변동의 주요 요인으로 보입니다."
 
 
 WEEKDAY_KOR = ["월", "화", "수", "목", "금", "토", "일"]
@@ -27829,7 +27952,7 @@ def _ops_channel_bucket_lines(df: pd.DataFrame, roas_col: str) -> list:
         under = judged[judged["구분"] == "목표 미달"]
 
         def _names_with_roas(sub):
-            return ", ".join(f"{_esc(r.channel, quote=False)}({getattr(r, roas_col):,.0f}%)" for r in sub.itertuples())
+            return ", ".join(f"{_esc(r.channel)}({getattr(r, roas_col):,.0f}%)" for r in sub.itertuples())
 
         if not over.empty:
             lines.append(
@@ -27850,7 +27973,8 @@ def _ops_channel_bucket_lines(df: pd.DataFrame, roas_col: str) -> list:
                 )
             )
     if not held.empty:
-        lines.append(f"판단 보류(광고비 {OPS_MIN_CHANNEL_SPEND:,}원 미만, 표본 부족): {', '.join(held['channel'])}")
+        lines.append(f"판단 보류(광고비 {OPS_MIN_CHANNEL_SPEND:,}원 미만, 표본 부족): "
+                     f"{', '.join(_esc(c) for c in held['channel'])}")
     return lines
 
 
@@ -27989,7 +28113,7 @@ def render_operation_comment_page(
                 st.markdown(f"직전 저장({prev_snap_date}) 대비 이번({cur_snap_date}) 소재 수치는 {creative_mover}")
 
         if not good.empty:
-            top_good = ", ".join(f"{_esc(r.creative, quote=False)}({r.roas:,.0f}%)" for r in good.head(3).itertuples())
+            top_good = ", ".join(f"{_esc(r.creative)}({r.roas:,.0f}%)" for r in good.head(3).itertuples())
             st.markdown(
                 f"**효율 우수 소재 ({len(good)}개)**: 계정 평균 대비 1.2배 이상 — 상위로는 {top_good} 등입니다. "
                 + _ops_next_action("이번 주 중 예산을 증액하거나 동일 소재를 타 캠페인/타겟팅으로 확장 적용해보는 것을 권장합니다."),
@@ -28000,7 +28124,7 @@ def render_operation_comment_page(
                 use_container_width=True, hide_index=True,
             )
         if not bad.empty:
-            worst_bad = ", ".join(f"{_esc(r.creative, quote=False)}({r.roas:,.0f}%)" for r in bad.head(3).itertuples())
+            worst_bad = ", ".join(f"{_esc(r.creative)}({r.roas:,.0f}%)" for r in bad.head(3).itertuples())
             st.markdown(
                 f"**효율 부진 소재 ({len(bad)}개)**: 계정 평균 대비 0.7배 이하 — 하위로는 {worst_bad} 등입니다. "
                 "다만 막 시작한 소재는 학습 기간(3~7일)을 감안해 성급히 끄지 않는 것을 권장합니다. "

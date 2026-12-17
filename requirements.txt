@@ -6,6 +6,9 @@ numpy==2.5.5
 openpyxl==3.1.5
 xlrd==2.0.2
 plotly==7.2.0
+# supabase·postgrest·requests가 모두 2.34.2인 건 복사 오류가 아니다 — 배포 화면 '배포 환경' 캡션
+# (패키지마다 importlib.metadata로 따로 읽은 값)이 셋 다 2.34.2로 나온다(2026-12-17 확인).
+# postgrest는 app.py가 직접 import하지 않는 supabase의 하위 의존성인데, supabase와 같이 올려야 해서 같이 고정한다.
 supabase==2.34.2
 postgrest==2.34.2
 python-dateutil==4.0.0
