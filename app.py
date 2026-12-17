@@ -4318,7 +4318,7 @@ def kpi_cards(df: pd.DataFrame):
     c1.metric("총 광고비 (VAT포함)", f"{cost:,.0f} 원")
     c2.metric("총 매출", f"{revenue:,.0f} 원")
     c3.metric("총 전환수", f"{conv:,.0f} 건")
-    c4.metric("ROAS", f"{roas:,.1f} %")
+    c4.metric("ROAS (VAT포함 광고비)", f"{roas:,.1f} %", help=KPI_VAT_HELP["ROAS(%·VAT+)"])
 
 
 def to_excel_bytes(df: pd.DataFrame) -> bytes:
@@ -4344,14 +4344,16 @@ KOR_COLS = {
     "conversions": "전환수",
     "revenue": "매출",
     "ctr": "CTR(%)",
-    "cpc": "CPC",
-    "cpa": "CPA",
+    # 비용 기준을 이름에 적는다(2026-12-17 리뷰 #13) — 계산은 그대로: CPC·ROAS는 광고비 VAT 포함,
+    # CPA만 VAT 제외라 나란히 보면 약 10% 차이가 난다. 머리글 툴팁(KPI_VAT_HELP)에 공식을 적었다.
+    "cpc": "CPC(VAT+)",
+    "cpa": "CPA(VAT제외)",
     "cvr": "CVR(%)",
-    "roas": "ROAS(%)",
+    "roas": "ROAS(%·VAT+)",
     "aov": "객단가",
     "ga_conversions": "GA-전환수",
     "ga_revenue": "GA-매출",
-    "ga_roas": "GA-ROAS(%)",
+    "ga_roas": "GA-ROAS(%·VAT+)",
     "report_month": "월",
     "report_date": "일자",
     "weekday": "요일",
@@ -4393,6 +4395,39 @@ KOR_COLS = {
 
 def korify(df: pd.DataFrame) -> pd.DataFrame:
     return df.rename(columns=KOR_COLS)
+
+
+# 표 머리글 툴팁 — 비율 지표가 어느 광고비(VAT 포함/제외) 기준인지(리뷰 #13). 계산은 바꾸지 않는다.
+KPI_VAT_HELP = {
+    "CPC(VAT+)": "광고비(VAT 포함) ÷ 클릭수",
+    "CPA(VAT제외)": "광고비(VAT 제외) ÷ 전환수 — CPC·ROAS(VAT 포함)와 기준이 달라 나란히 보면 약 10% 차이",
+    "ROAS(%·VAT+)": "매출 ÷ 광고비(VAT 포함) × 100",
+    "GA-ROAS(%·VAT+)": "GA 매출 ÷ 광고비(VAT 포함) × 100",
+    # 채널 성과·소재별 성과·채널 퍼널 표 — 광고비는 전부 VAT 포함
+    "CPC": "광고비(VAT 포함) ÷ 클릭",
+    "가입당비용": "광고비(VAT 포함) ÷ 회원가입",
+    "GA ROAS": "GA 매출 ÷ 광고비(VAT 포함) × 100",
+    "ROAS": "매출 ÷ 광고비(VAT 포함) × 100",
+    "가입 CAC": "광고비(VAT 포함) ÷ 회원가입",
+    "첫구매 CAC": "광고비(VAT 포함) ÷ 첫구매",
+    "신규 ROAS": "신규 매출 ÷ 광고비(VAT 포함) × 100",
+    "재구매 CAC": "광고비(VAT 포함) ÷ 재구매",
+    "재구매 ROAS": "재구매 매출 ÷ 광고비(VAT 포함) × 100",
+}
+
+
+def _kpi_th_title(h) -> str:
+    """머리글 h에 붙일 title 속성(툴팁). 해당 없으면 ''."""
+    t = KPI_VAT_HELP.get(str(h))
+    return f' title="{_esc(t)}"' if t else ""
+
+
+def _kpi_col_help(df: pd.DataFrame) -> dict:
+    """st.dataframe column_config — 비율 지표 머리글에 같은 툴팁."""
+    try:
+        return {c: st.column_config.Column(help=KPI_VAT_HELP[c]) for c in df.columns if c in KPI_VAT_HELP}
+    except Exception:
+        return {}
 
 
 # 종합 대시보드(주간 추이)만 예전처럼 전체 프리셋을 쓰고, 나머지 페이지는 아래 축약판을 쓴다
@@ -4670,12 +4705,12 @@ def render_html_table(table: pd.DataFrame, raw: pd.DataFrame = None, raw_label_m
 
     if sortable_keys:
         thead = "".join(
-            f'<th class="stco-sortable" data-key="{_esc(sortable_keys[c])}">{_esc(c)} <span class="stco-sort-arrow">⇅</span></th>'
-            if c in sortable_keys else f"<th>{_esc(c)}</th>"
+            f'<th class="stco-sortable" data-key="{_esc(sortable_keys[c])}"{_kpi_th_title(c)}>{_esc(c)} <span class="stco-sort-arrow">⇅</span></th>'
+            if c in sortable_keys else f"<th{_kpi_th_title(c)}>{_esc(c)}</th>"
             for c in cols
         )
     else:
-        thead = "".join(f"<th>{_esc(c)}</th>" for c in cols)
+        thead = "".join(f"<th{_kpi_th_title(c)}>{_esc(c)}</th>" for c in cols)
 
     # TOTAL 행이 맨 위/맨 아래 중 어느 쪽에 있는지에 따라, 정렬 후에도 같은 위치에 고정한다.
     total_pin = "top" if (not table.empty and str(table.iloc[0][cols[0]]).strip() == "TOTAL") else "bottom"
@@ -4850,9 +4885,9 @@ CREATIVE_SORT_COLS = {
     "노출수": "impressions",
     "클릭수": "clicks",
     "CTR(%)": "ctr",
-    "CPC": "cpc",
+    KOR_COLS["cpc"]: "cpc",          # 'CPC(VAT+)' — 이름을 바꿔도 정렬이 안 끊기게 KOR_COLS에서 가져온다
     "전환수": "conversions",
-    "ROAS(%)": "roas",
+    KOR_COLS["roas"]: "roas",
 }
 
 
@@ -4874,10 +4909,10 @@ def render_sortable_creative_table(show: pd.DataFrame, raw: pd.DataFrame, html_c
         sort_key = CREATIVE_SORT_COLS.get(c)
         if sort_key:
             thead_cells.append(
-                f'<th class="stco-sortable" data-key="{_esc(sort_key)}">{_esc(c)} <span class="stco-sort-arrow">⇅</span></th>'
+                f'<th class="stco-sortable" data-key="{_esc(sort_key)}"{_kpi_th_title(c)}>{_esc(c)} <span class="stco-sort-arrow">⇅</span></th>'
             )
         else:
-            thead_cells.append(f"<th>{_esc(c)}</th>")
+            thead_cells.append(f"<th{_kpi_th_title(c)}>{_esc(c)}</th>")
     thead = "".join(thead_cells)
 
     row_htmls = []
@@ -7364,7 +7399,7 @@ def render_overview_page(
             with c2:
                 fig2 = px.line(
                     fw, x="주", y="roas", markers=True, title="주간 ROAS 추이 (%)",
-                    labels={"roas": "ROAS(%)"},
+                    labels={"roas": KOR_COLS["roas"]},
                     category_orders={"주": week_label_order},
                 )
                 fig2.update_yaxes(tickformat=",.0f", ticksuffix="%")
@@ -7388,7 +7423,7 @@ def render_overview_page(
             fm_chart = fm_chart.assign(월=month_label_order)
             fig3 = px.line(
                 fm_chart, x="월", y=["플랫폼 ROAS", "GA ROAS"], markers=True,
-                labels={"value": "ROAS(%)", "variable": "기준"},
+                labels={"value": KOR_COLS["roas"], "variable": "기준"},
                 title="플랫폼 리포팅 ROAS vs GA 기준 ROAS",
                 category_orders={"월": month_label_order},
             )
@@ -7495,7 +7530,7 @@ def render_channel_page(channels: pd.DataFrame, snapshot: pd.DataFrame, ga_chann
         by_channel_chart["roas_label"] = by_channel_chart["roas"].map(lambda v: f"{v:.0f}%")
         fig = px.bar(
             by_channel_chart, x="channel", y="roas", title="매체별 ROAS (%, 선택 기간 합산)", text="roas_label",
-            labels={"channel": "매체", "roas": "ROAS(%)"},
+            labels={"channel": "매체", "roas": KOR_COLS["roas"]},
         )
         fig.update_yaxes(tickformat=",.0f", ticksuffix="%")
         fig.update_traces(hovertemplate="매체=%{x}<br>ROAS=%{y:,.0f}%<extra></extra>")
@@ -7540,7 +7575,9 @@ def render_channel_page(channels: pd.DataFrame, snapshot: pd.DataFrame, ga_chann
         st.caption(f"기준월: {latest_month}")
         cols = ["channel", "impressions", "clicks", "cost_incl_vat", "conversions", "revenue", "roas", "ga_conversions", "ga_revenue", "ga_roas"]
         cols = [c for c in cols if c in snap_latest.columns]
-        st.dataframe(korify(format_display(snap_latest[cols].sort_values("cost_incl_vat", ascending=False))), use_container_width=True, hide_index=True)
+        _snap_show = korify(format_display(snap_latest[cols].sort_values("cost_incl_vat", ascending=False)))
+        st.dataframe(_snap_show, use_container_width=True, hide_index=True,
+                     column_config=_kpi_col_help(_snap_show))
 
 
 # "리타겟팅 매체(자사몰)"이 아니라 "리타겟팅 매체(네이버 스토어)"로 따로 빼는 채널.
@@ -7776,7 +7813,7 @@ def render_targeting_performance_page(audience: pd.DataFrame, creatives_fallback
             new_chart_df["roas_label"] = new_chart_df["roas"].map(lambda v: f"{v:.0f}%")
             fig_new = px.bar(
                 new_chart_df, x="channel", y="roas", text="roas_label",
-                labels={"channel": "매체", "roas": "ROAS(%)"},
+                labels={"channel": "매체", "roas": KOR_COLS["roas"]},
             )
             fig_new.update_yaxes(tickformat=",.0f", ticksuffix="%")
             fig_new.update_traces(hovertemplate="매체=%{x}<br>ROAS=%{y:,.0f}%<extra></extra>")
@@ -7791,7 +7828,7 @@ def render_targeting_performance_page(audience: pd.DataFrame, creatives_fallback
             re_chart_df["roas_label"] = re_chart_df["roas"].map(lambda v: f"{v:.0f}%")
             fig_re = px.bar(
                 re_chart_df, x="channel", y="roas", text="roas_label",
-                labels={"channel": "매체", "roas": "ROAS(%)"},
+                labels={"channel": "매체", "roas": KOR_COLS["roas"]},
             )
             fig_re.update_yaxes(tickformat=",.0f", ticksuffix="%")
             fig_re.update_traces(hovertemplate="매체=%{x}<br>ROAS=%{y:,.0f}%<extra></extra>")
@@ -17151,7 +17188,8 @@ def render_monthly_trend_page(ad_spend, ga_daily, channel_mix, master=None, budg
     st.markdown(f"#### {bunit if bunit != '연간' else '연'} × 매체 표")
     st.dataframe(tb, use_container_width=True, hide_index=True, column_config={
         c: st.column_config.NumberColumn(format="localized") for c in ("광고비", "매출 PC", "매출 MO", "매출 기기 미구분", "매출 합계")
-    } | {"ROAS(%)": st.column_config.NumberColumn(format="%.0f%%"),
+    } | {"ROAS(%)": st.column_config.NumberColumn(format="%.0f%%",
+                                                  help="매출 합계 ÷ 광고비(VAT 포함) × 100"),
          "직전 대비 ROAS(%p)": st.column_config.NumberColumn(format="%+.0f")})
     try:
         import io
@@ -17610,7 +17648,7 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
              "회원가입", "가입당비용", "GA 구매", "GA 매출", "GA ROAS", "월 예산(VAT 포함)", "예산 소진율"]
     # 맨 앞 '구분' 칸에 전체 선택 상자 — 매체를 골라 그 매체들만 합쳐 보는 용도(소재별 성과와 같은 방식)
     th = "".join(
-        f'<th class="{"l" if h in ("구분", "매체") else ""}">'
+        f'<th class="{"l" if h in ("구분", "매체") else ""}"{_kpi_th_title(h)}>'
         + ('<input type="checkbox" class="cp-chkall" title="전체 선택">' if h == "구분" else "")
         + f'{h}<span class="cp-ar">&#8645;</span></th>'
         for h in heads)
@@ -26436,7 +26474,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             _head = list(_head)
             if "판정" in _head:
                 _head.insert(_head.index("판정"), "ON/OFF")
-            th = "".join(f'<th class="{"l" if i == 0 else ""}">{h}'
+            th = "".join(f'<th class="{"l" if i == 0 else ""}"{_kpi_th_title(h)}>{h}'
                          f'<span class="fv4-ar">&#8645;</span></th>'
                          for i, h in enumerate(_head))
             # ON/OFF 직접 체크 — GFA만이 아니라 **모든 매체**. API로 받은 상태(메타·구글 등)는
@@ -27787,7 +27825,7 @@ def render_ga_channel_funnel_page(
 
         def build_table(tid, head_labels, sum_row, data_rows):
             th = "".join(
-                f'<th class="{"l" if h == "채널" else ""}">{h}'
+                f'<th class="{"l" if h == "채널" else ""}"{_kpi_th_title(h)}>{h}'
                 f'<span class="fv4-ar">&#8645;</span></th>' for h in head_labels)
             return (f'<table class="fv4-tbl" id="{tid}"><thead><tr>{th}</tr></thead>'
                     f'<tbody>{sum_row}{"".join(data_rows)}</tbody></table>')
@@ -28534,10 +28572,9 @@ def render_operation_comment_page(
                 + _ops_next_action("이번 주 중 예산을 증액하거나 동일 소재를 타 캠페인/타겟팅으로 확장 적용해보는 것을 권장합니다."),
                 unsafe_allow_html=True,
             )
-            st.dataframe(
-                korify(format_display(good[["channel", "creative", "cost_incl_vat", "roas"]])),
-                use_container_width=True, hide_index=True,
-            )
+            _good_show = korify(format_display(good[["channel", "creative", "cost_incl_vat", "roas"]]))
+            st.dataframe(_good_show, use_container_width=True, hide_index=True,
+                         column_config=_kpi_col_help(_good_show))
         if not bad.empty:
             worst_bad = ", ".join(f"{_esc(r.creative)}({r.roas:,.0f}%)" for r in bad.head(3).itertuples())
             st.markdown(
@@ -28546,10 +28583,9 @@ def render_operation_comment_page(
                 + _ops_next_action("이번 주엔 문구/이미지 교체를 먼저 시도하고, 다음 주까지 개선이 없으면 축소/OFF를 검토하세요."),
                 unsafe_allow_html=True,
             )
-            st.dataframe(
-                korify(format_display(bad[["channel", "creative", "cost_incl_vat", "roas"]])),
-                use_container_width=True, hide_index=True,
-            )
+            _bad_show = korify(format_display(bad[["channel", "creative", "cost_incl_vat", "roas"]]))
+            st.dataframe(_bad_show, use_container_width=True, hide_index=True,
+                         column_config=_kpi_col_help(_bad_show))
         if good.empty and bad.empty:
             st.caption("우수/부진으로 구분될 만큼 표본이 확보된 소재가 아직 없습니다.")
 

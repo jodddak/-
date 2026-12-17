@@ -365,3 +365,38 @@ class P12LoadOrderAndVerify(unittest.TestCase):
                 {"report_date": "2026-01-01", "channel": "a", "creative": "x", "source": "s", "adset": None}]
         df = app._load_verify("ad_creative_daily", "ad_creative_daily", rows, 2)
         self.assertEqual(len(df), 2)                                    # 키가 빈 행은 중복으로 안 봄
+
+
+# ── #13 KPI VAT 표기(계산은 그대로) ─────────────────────────────────────
+class P13VatLabels(unittest.TestCase):
+    def _df(self):
+        return pd.DataFrame([{"channel": "메타", "impressions": 1000, "clicks": 50, "cost_incl_vat": 110000.0,
+                              "cost_excl_vat": 100000.0, "conversions": 4, "revenue": 440000.0}])
+
+    def test_values_unchanged_and_labels(self):
+        k = app.add_kpis(self._df()).iloc[0]
+        self.assertAlmostEqual(k["cpc"], 2200.0)          # VAT 포함 ÷ 클릭 (그대로)
+        self.assertAlmostEqual(k["cpa"], 25000.0)         # VAT 제외 ÷ 전환 (그대로 — 팀 합의 전 변경 금지)
+        self.assertAlmostEqual(k["roas"], 400.0)          # 매출 ÷ VAT 포함
+        cols = list(app.korify(app.add_kpis(self._df())).columns)
+        for lbl in ("CPC(VAT+)", "CPA(VAT제외)", "ROAS(%·VAT+)"):
+            self.assertIn(lbl, cols)
+        self.assertNotIn("CPA", cols)
+
+    def test_tooltips(self):
+        self.assertIn("VAT 제외", app._kpi_th_title("CPA(VAT제외)"))
+        self.assertIn("VAT 포함", app._kpi_th_title("ROAS(%·VAT+)"))
+        self.assertIn("VAT 포함", app._kpi_th_title("가입당비용"))
+        self.assertEqual(app._kpi_th_title("노출수"), "")
+        got = []
+        with _Patch(app.components, html=lambda h, **k: got.append(h)), \
+                _Patch(app.st, markdown=lambda h, **k: got.append(str(h))):
+            app.render_html_table(app.korify(app.add_kpis(self._df())))          # 정렬 없는 표(st.markdown)
+            k = app.add_kpis(self._df())
+            app.render_html_table(app.korify(k), raw=k)                          # 정렬 표(iframe)
+        self.assertEqual(len([h for h in got if 'title="광고비(VAT 제외)' in h]), 2)
+
+    def test_creative_sort_keys_follow_labels(self):
+        self.assertIn(app.KOR_COLS["cpc"], app.CREATIVE_SORT_COLS)
+        self.assertIn(app.KOR_COLS["roas"], app.CREATIVE_SORT_COLS)
+        self.assertNotIn("ROAS(%)", app.CREATIVE_SORT_COLS)
