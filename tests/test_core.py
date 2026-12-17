@@ -23,9 +23,14 @@ class AddKpis(unittest.TestCase):
             {"impressions": 0, "clicks": 0, "cost_incl_vat": 0, "cost_excl_vat": 0,
              "conversions": 0, "revenue": 10000}])
         k = app.add_kpis(df)[["ctr", "cpc", "cpa", "cvr", "roas", "aov"]].round(4).values.tolist()
-        # CPC·ROAS는 VAT 포함, CPA는 VAT 제외(현재 정의 — P2-13에서 바꿀지 결정 예정)
+        # CPC·ROAS는 VAT 포함, CPA는 VAT 제외(P2-13: 계산 그대로, 이름·툴팁에 표기)
         self.assertEqual(k[0], [5.0, 2200.0, 20000.0, 10.0, 400.0, 88000.0])
-        self.assertEqual(k[1], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])      # 비용 0이면 ROAS 0(현재 정의)
+        # 2026-12-17 후속 배치(사용자 승인 정책 변경): 비용 0·매출>0이면 ROAS는 계산 불가(NaN, 화면 '—')
+        self.assertEqual(k[1][:4] + k[1][5:], [0.0, 0.0, 0.0, 0.0, 0.0])
+        self.assertTrue(pd.isna(k[1][4]))
+        both0 = app.add_kpis(pd.DataFrame([{"impressions": 0, "clicks": 0, "cost_incl_vat": 0,
+                                            "cost_excl_vat": 0, "conversions": 0, "revenue": 0}]))
+        self.assertEqual(float(both0["roas"].iloc[0]), 0.0)          # 둘 다 0이면 0% 그대로
 
 
 class CrJudge(unittest.TestCase):

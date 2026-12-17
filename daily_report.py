@@ -24,6 +24,7 @@ import argparse
 import os
 import smtplib
 import sys
+import time
 from datetime import date, datetime, timedelta
 from email.header import Header
 from email.mime.multipart import MIMEMultipart
@@ -147,28 +148,91 @@ def mark_sent(client, key: str, subject: str):
               "mail_log 표가 없으면 같은 리포트가 두 번 올 수 있습니다.", file=sys.stderr)
 
 
+# 끝까지 못 받은 표 {표 이름: {"got": 받은 행, "total": 전체 행, "why": 이유}} — main이 보고 메일 처리를 정한다.
+# (2026-12-17 후속 배치) 예전엔 페이지 하나가 실패하면 경고만 찍고 받은 만큼으로 메일을 보냈다. 날짜 오름차순으로
+# 받으니 최근 날짜부터 빠져, 매출이 덜 잡히면 감액·광고비가 덜 잡히면 증액을 잘못 권할 수 있었다.
+PARTIAL_LOADS: dict = {}
+
+
 def load_table(client, name: str, since: date | None = None,
                order_cols: list[str] | None = None) -> pd.DataFrame:
     """표 하나를 통째로 읽는다. 1000행씩 나눠 받되 기본키로 정렬해 경계를 고정한다
-    (정렬을 안 하면 페이지마다 순서가 달라져 같은 행이 두 번 오거나 빠질 수 있다)."""
-    rows, page = [], 0
+    (정렬을 안 하면 페이지마다 순서가 달라져 같은 행이 두 번 오거나 빠질 수 있다).
+
+    받은 뒤 검증한다(대시보드 _load_verify와 같은 규칙): 첫 응답의 전체 행 수(count)를 같이 받고,
+    페이지는 실패하면 두 번 더 시도한다. 기본키가 같은 행이 두 번 왔으면(키 빈 행 제외) 하나만 남기고,
+    그래도 전체 행 수보다 적거나 끝까지 못 받았으면 PARTIAL_LOADS에 남긴다(받은 만큼은 그대로 돌려준다)."""
+    rows, page, total, why = [], 0, None, ""
     while True:
-        q = client.table(name).select("*")
-        if since is not None:
-            q = q.gte("report_date", since.isoformat())
-        for c in (order_cols or []):
-            q = q.order(c)
-        try:
-            resp = q.range(page * PAGE, page * PAGE + PAGE - 1).execute()
-        except Exception as e:
-            print(f"[경고] '{name}' 조회 실패: {e}", file=sys.stderr)
+        chunk, err = None, None
+        for _try in range(3):
+            q = client.table(name).select("*", count="exact") if page == 0 else client.table(name).select("*")
+            if since is not None:
+                q = q.gte("report_date", since.isoformat())
+            for c in (order_cols or []):
+                q = q.order(c)
+            try:
+                resp = q.range(page * PAGE, page * PAGE + PAGE - 1).execute()
+                chunk = resp.data or []
+                if page == 0:
+                    total = getattr(resp, "count", None)
+                break
+            except Exception as e:
+                err = e
+                time.sleep(1 + _try)
+        if chunk is None:
+            print(f"[경고] '{name}' 조회 실패({page + 1}번째 페이지): {err}", file=sys.stderr)
+            why = f"{page + 1}번째 페이지 조회 실패"
             break
-        chunk = resp.data or []
         rows.extend(chunk)
         if len(chunk) < PAGE:
             break
         page += 1
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    keys = [c for c in (order_cols or []) if c in df.columns]
+    if keys and not df.empty:
+        dup = df.duplicated(subset=keys, keep="first") & df[keys].notna().all(axis=1)
+        if bool(dup.any()):
+            print(f"[알림] '{name}' 기본키 중복 {int(dup.sum())}행 제거(페이지 경계 밀림)", file=sys.stderr)
+            df = df[~dup].reset_index(drop=True)
+    try:
+        _tot = int(total) if total is not None else None
+    except (TypeError, ValueError):
+        _tot = None
+    if why or (_tot is not None and len(df) < _tot):
+        PARTIAL_LOADS[name] = {"got": len(df), "total": _tot if _tot is not None else "?",
+                               "why": why or "받은 행이 전체보다 적음"}
+        print(f"[경고] '{name}' 부분 데이터 — {len(df):,}/{PARTIAL_LOADS[name]['total']}행", file=sys.stderr)
+    return df
+
+
+def partial_note() -> str:
+    """메일 맨 위에 적을 부분 데이터 안내(없으면 '')."""
+    if not PARTIAL_LOADS:
+        return ""
+    bits = " · ".join(
+        f"{n} {v['got']:,}/{v['total'] if isinstance(v['total'], str) else format(v['total'], ',')}행"
+        for n, v in sorted(PARTIAL_LOADS.items()))
+    return ("부분 데이터 — 저장소에서 표를 끝까지 못 받았습니다(" + bits + "). 아래 숫자는 실제보다 작을 수 "
+            "있어(최근 날짜부터 빠짐) 매체별 제안은 모두 '판단 보류'로 낮췄습니다. Actions에서 Run workflow로 "
+            "다시 보내면 새로 받습니다.")
+
+
+def wait_for_next_try(dedupe: bool, dry_run: bool, kst_hour: int) -> bool:
+    """예약 실행(--dedupe)이고 마감(한국 12시) 전이면 이번엔 보내지 않고 다음 시도에 맡긴다."""
+    return bool(dedupe and not dry_run and kst_hour < 12)
+
+
+def hold_actions_for_partial(head: str, items: list) -> tuple:
+    """부분 데이터일 때 NEXT BEST ACTION을 '판단 보류'로 낮춘다(증액·감액 오발 방지)."""
+    out = []
+    for it in items:
+        if it.get("cls") in ("up", "down", "keep"):
+            out.append({**it, "tag": "판단 보류", "cls": "hold",
+                        "text": "부분 데이터라 판단 보류 — " + str(it.get("text") or "")})
+        else:
+            out.append(it)
+    return "부분 데이터라 이번 제안은 판단 보류입니다.", out
 
 
 # ──────────────────────────────────────────────────────────────
@@ -891,15 +955,32 @@ def main():
                         "미완성입니다. 대시보드를 한 번 열면 받아오고, 그 뒤 Actions에서 "
                         "Run workflow로 다시 보내면 됩니다.")
 
+    # ── 표를 끝까지 못 받았는가(부분 데이터) — 미수집과 같은 2단계 ──────────────
+    # 예약 실행이고 마감(한국 12시) 전이면 이번엔 보내지 않고 다음 시도에 맡긴다. 마감 후거나 손으로
+    # 돌린 경우엔 보내되 제목에 [부분 데이터], 본문 맨 위에 표·행 수를 적고 제안은 판단 보류로 낮춘다.
+    part_note = partial_note()
+    if part_note:
+        kst_hour = (datetime.utcnow() + timedelta(hours=9)).hour
+        if wait_for_next_try(args.dedupe, args.dry_run, kst_hour):
+            print(f"[대기] 부분 데이터({', '.join(sorted(PARTIAL_LOADS))}) — 이번엔 보내지 않고 "
+                  "다음 예약 시도에서 다시 받습니다.")
+            return
+
     prev = totals(build_rows(ad_spend, ga_daily, master, p_start, p_end))
     series = daily_series(ad_spend, ga_daily, master, start, end) if weekly else None
 
     head, items, floor = build_actions(df, n_days)
+    if part_note:
+        head, items = hold_actions_for_partial(head, items)
     gap = spend_gap_note(ga_daily, ad_spend, start, end)
     if missing_note:
         gap = missing_note + (" " + gap if gap else "")
+    if part_note:
+        gap = part_note + (" " + gap if gap else "")
     html = render_html(weekly, start, end, df, prev, head, items, gap, floor, series)
     text = render_text(weekly, start, end, df, prev, head, items, series)
+    if part_note:
+        text = "⚠️ " + part_note + "\n\n" + text
 
     t = totals(df)
     if weekly:
@@ -910,6 +991,8 @@ def main():
                    f"ROAS {t['roas']:,.0f}% · 매출 {t['rev']:,.0f}원")
     if missing_note:
         subject = "[데이터 미수집] " + subject
+    if part_note:
+        subject = "[부분 데이터] " + subject
 
     if args.dry_run:
         print(subject)

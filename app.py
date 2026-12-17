@@ -4394,6 +4394,44 @@ def parse_workbook(file, today: date):
 # ──────────────────────────────────────────────────────────────
 # KPI
 # ──────────────────────────────────────────────────────────────
+# ── ROAS 정의 불가(2026-12-17 후속 배치) ─────────────────────────────────────
+# 광고비가 0인데 매출이 있으면(광고비 미연동·정액 상품 등) ROAS는 0%가 아니라 '계산 불가'다.
+# 0%로 두면 미연동 매체가 최하위로 읽힌다. 내부값은 NaN, 화면은 '—'. 광고비·매출이 둘 다 0이면 0% 그대로.
+# GA-ROAS도 같은 규칙(GA 매출 ÷ 광고비). 판정 임계값·평균(총매출÷총광고비)은 바꾸지 않는다.
+ROAS_NA_TEXT = "\u2014"
+
+
+def roas_pct(rev, cost):
+    """스칼라 ROAS(%) — 광고비>0: 매출÷광고비×100, 광고비 0·매출>0: NaN, 둘 다 0: 0."""
+    try:
+        rev = float(rev or 0)
+        cost = float(cost or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if cost > 0:
+        return rev / cost * 100
+    return float("nan") if rev > 0 else 0.0
+
+
+def roas_pct_vec(rev, cost):
+    """열 단위 ROAS(%) — roas_pct와 같은 규칙."""
+    rev = pd.to_numeric(rev, errors="coerce").fillna(0) if isinstance(rev, pd.Series) else rev
+    cost = pd.to_numeric(cost, errors="coerce").fillna(0) if isinstance(cost, pd.Series) else cost
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(np.asarray(cost) > 0, np.asarray(rev) / np.where(np.asarray(cost) > 0, cost, 1) * 100,
+                        np.where(np.asarray(rev) > 0, np.nan, 0.0))
+
+
+def roas_txt(v, fmt: str = ",.0f", suffix: str = "%") -> str:
+    """ROAS 표시 — NaN·None이면 '—'(계산 불가)."""
+    try:
+        if v is None or pd.isna(v):
+            return ROAS_NA_TEXT
+        return f"{float(v):{fmt}}{suffix}"
+    except (TypeError, ValueError):
+        return ROAS_NA_TEXT
+
+
 def add_kpis(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     cost_in = df["cost_incl_vat"] if "cost_incl_vat" in df else 0
@@ -4402,10 +4440,10 @@ def add_kpis(df: pd.DataFrame) -> pd.DataFrame:
     df["cpc"] = np.where(df.get("clicks", 0) > 0, cost_in / df["clicks"], 0)
     df["cpa"] = np.where(df.get("conversions", 0) > 0, cost_ex / df["conversions"], 0)
     df["cvr"] = np.where(df.get("clicks", 0) > 0, df["conversions"] / df["clicks"] * 100, 0)
-    df["roas"] = np.where(cost_in > 0, df["revenue"] / cost_in * 100, 0)
+    df["roas"] = roas_pct_vec(df["revenue"], cost_in)           # 광고비 0·매출>0 → NaN(—)
     df["aov"] = np.where(df.get("conversions", 0) > 0, df["revenue"] / df["conversions"], 0)
     if "ga_revenue" in df.columns:
-        df["ga_roas"] = np.where(cost_in > 0, df["ga_revenue"] / cost_in * 100, 0)
+        df["ga_roas"] = roas_pct_vec(df["ga_revenue"], cost_in)
     return df
 
 
@@ -4413,12 +4451,12 @@ def kpi_cards(df: pd.DataFrame):
     cost = df["cost_incl_vat"].sum()
     revenue = df["revenue"].sum()
     conv = df["conversions"].sum()
-    roas = (revenue / cost * 100) if cost > 0 else 0
+    roas = roas_pct(revenue, cost)
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("총 광고비 (VAT포함)", f"{cost:,.0f} 원")
     c2.metric("총 매출", f"{revenue:,.0f} 원")
     c3.metric("총 전환수", f"{conv:,.0f} 건")
-    c4.metric("ROAS (VAT포함 광고비)", f"{roas:,.1f} %", help=KPI_VAT_HELP["ROAS(%·VAT+)"])
+    c4.metric("ROAS (VAT포함 광고비)", roas_txt(roas, ",.1f", " %"), help=KPI_VAT_HELP["ROAS(%·VAT+)"])
 
 
 def to_excel_bytes(df: pd.DataFrame) -> bytes:
@@ -4741,7 +4779,8 @@ def format_display(df: pd.DataFrame) -> pd.DataFrame:
         elif c in PCT2_COLS:
             df[c] = pd.to_numeric(df[c], errors="coerce").map(lambda v: f"{v:.2f}%" if pd.notna(v) else "")
         elif c in PCT0_COLS:
-            df[c] = pd.to_numeric(df[c], errors="coerce").map(lambda v: f"{v:.0f}%" if pd.notna(v) else "")
+            # ROAS·GA-ROAS — NaN은 '계산 불가'(광고비 0·매출>0)라 '—'
+            df[c] = pd.to_numeric(df[c], errors="coerce").map(lambda v: f"{v:.0f}%" if pd.notna(v) else ROAS_NA_TEXT)
     return df
 
 
@@ -5135,7 +5174,7 @@ def pct_change_row(d_full: pd.DataFrame, latest_pos: int, numeric_cols: list, la
         if c not in d_full.columns:
             continue
         pv, lv = prev.get(c), latest.get(c)
-        if pd.isna(pv) or pv in (0, None):
+        if pd.isna(pv) or pv in (0, None) or lv is None or pd.isna(lv):   # 한쪽이 계산 불가(ROAS NaN)면 증감 없음
             row[c] = "-"
             continue
         change = (lv - pv) / abs(pv) * 100
@@ -5167,9 +5206,9 @@ def build_total_row(view_raw: pd.DataFrame, display_cols: list, label_col: str, 
         "cpc": (cost_in / clk) if clk else 0,
         "cpa": (cost_ex / conv) if conv else 0,
         "cvr": (conv / clk * 100) if clk else 0,
-        "roas": (revenue / cost_in * 100) if cost_in else 0,
+        "roas": roas_pct(revenue, cost_in),
         "aov": (revenue / conv) if conv else 0,
-        "ga_roas": (ga_rev / cost_in * 100) if cost_in else 0,
+        "ga_roas": roas_pct(ga_rev, cost_in),
     }
     row = {label_col: label_text}
     for c in display_cols:
@@ -5184,7 +5223,7 @@ def build_total_row(view_raw: pd.DataFrame, display_cols: list, label_col: str, 
         elif c in PCT2_COLS:
             row[c] = f"{v:.2f}%"
         elif c in PCT0_COLS:
-            row[c] = f"{v:.0f}%"
+            row[c] = roas_txt(v)          # ROAS 계산 불가(광고비 0·매출>0)면 '—'
         else:
             row[c] = v
     return row
@@ -7555,7 +7594,7 @@ def render_overview_page(
                 wk = wk.merge(ga_wk, on="week_start", how="left")
                 wk["ga_conversions"] = wk["ga_conversions"].fillna(0)
                 wk["ga_revenue"] = wk["ga_revenue"].fillna(0)
-                wk["ga_roas"] = np.where(wk["cost_incl_vat"] > 0, wk["ga_revenue"] / wk["cost_incl_vat"] * 100, 0)
+                wk["ga_roas"] = roas_pct_vec(wk["ga_revenue"], wk["cost_incl_vat"])
         week_show_cols = ["week_range", "week_no", "impressions", "clicks", "ctr", "cpc",
                            "cost_excl_vat", "cost_incl_vat", "signups", "cpa", "conversions", "cvr", "revenue", "roas", "aov"]
         if not wk.empty and "ga_conversions" in wk.columns:
@@ -7577,7 +7616,7 @@ def render_overview_page(
                 dy = dy.merge(ga_dy, on="report_date", how="left")
                 dy["ga_conversions"] = dy["ga_conversions"].fillna(0)
                 dy["ga_revenue"] = dy["ga_revenue"].fillna(0)
-                dy["ga_roas"] = np.where(dy["cost_incl_vat"] > 0, dy["ga_revenue"] / dy["cost_incl_vat"] * 100, 0)
+                dy["ga_roas"] = roas_pct_vec(dy["ga_revenue"], dy["cost_incl_vat"])
         day_show_cols = ["report_date", "impressions", "clicks", "ctr", "cpc", "cost_excl_vat", "cost_incl_vat",
                           "signups", "cpa", "conversions", "cvr", "revenue", "roas", "aov"]
         if not dy.empty and "ga_conversions" in dy.columns:
@@ -7617,12 +7656,10 @@ def render_channel_page(channels: pd.DataFrame, snapshot: pd.DataFrame, ga_chann
             by_channel["ga_revenue"] = by_channel["ga_revenue"].fillna(0)
         by_channel = add_kpis(by_channel).sort_values("cost_incl_vat", ascending=False)
         if "ga_revenue" in by_channel.columns:
-            by_channel["ga_roas"] = np.where(
-                by_channel["cost_incl_vat"] > 0, by_channel["ga_revenue"] / by_channel["cost_incl_vat"] * 100, 0
-            )
+            by_channel["ga_roas"] = roas_pct_vec(by_channel["ga_revenue"], by_channel["cost_incl_vat"])
 
         by_channel_chart = by_channel.copy()
-        by_channel_chart["roas_label"] = by_channel_chart["roas"].map(lambda v: f"{v:.0f}%")
+        by_channel_chart["roas_label"] = by_channel_chart["roas"].map(roas_txt)
         fig = px.bar(
             by_channel_chart, x="channel", y="roas", title="매체별 ROAS (%, 선택 기간 합산)", text="roas_label",
             labels={"channel": "매체", "roas": KOR_COLS["roas"]},
@@ -7703,22 +7740,25 @@ def _ops_targeting_summary_comment(audience_summary: pd.DataFrame, total_row: pd
     같은 기간을 그대로 따른다 — '지난주'로 보고 싶으면 위 기간 선택에서 '지난주'를 고르면 된다."""
     status = _ops_kpi_status(total_row["roas"])
     bits = [
-        f"**{start:%Y-%m-%d}~{end:%Y-%m-%d} 기준 전체 ROAS {total_row['roas']:,.0f}%로 {status}**입니다 "
+        f"**{start:%Y-%m-%d}~{end:%Y-%m-%d} 기준 전체 ROAS {roas_txt(total_row['roas'])}로 {status}**입니다 "
         f"(KPI {OPS_KPI_ROAS_LOW}~{OPS_KPI_ROAS_HIGH}%)."
     ]
     new_r = audience_summary[audience_summary["channel"] == "신규 타겟팅"]
     re_r = audience_summary[audience_summary["channel"] == "리타겟팅"]
     if not new_r.empty and not re_r.empty and total_row["revenue"]:
         n, r = new_r.iloc[0], re_r.iloc[0]
-        if r["roas"] >= n["roas"]:
+        if pd.isna(n["roas"]) or (pd.notna(r["roas"]) and r["roas"] >= n["roas"]):
             lead_label, lead, other_label, other = "리타겟팅", r, "신규 타겟팅", n
         else:
             lead_label, lead, other_label, other = "신규 타겟팅", n, "리타겟팅", r
         rev_share = lead["revenue"] / total_row["revenue"] * 100
-        ratio_txt = f"{(lead['roas'] / other['roas']):.1f}배 높습니다." if other["roas"] else "훨씬 높습니다."
+        if pd.isna(lead["roas"]) or pd.isna(other["roas"]):
+            ratio_txt = "광고비가 없는 쪽이 있어 ROAS는 비교하지 않습니다."
+        else:
+            ratio_txt = f"{(lead['roas'] / other['roas']):.1f}배 높습니다." if other["roas"] else "훨씬 높습니다."
         bits.append(
             f"{lead_label}이 매출의 {rev_share:,.0f}%를 차지하며 계정 성과를 견인했고, "
-            f"ROAS도 {lead['roas']:,.0f}%로 {other_label}({other['roas']:,.0f}%) 대비 {ratio_txt}"
+            f"ROAS도 {roas_txt(lead['roas'])}로 {other_label}({roas_txt(other['roas'])}) 대비 {ratio_txt}"
         )
     return " ".join(bits)
 
@@ -7733,7 +7773,7 @@ def _targeting_total_row(df: pd.DataFrame, label: str = "TOTAL") -> pd.DataFrame
     row["ctr"] = (row["clicks"] / row["impressions"] * 100) if row["impressions"] else 0
     row["cpc"] = (row["cost_incl_vat"] / row["clicks"]) if row["clicks"] else 0
     row["signup_rate"] = (row["signups"] / row["clicks"] * 100) if row["clicks"] else 0
-    row["roas"] = (row["revenue"] / row["cost_incl_vat"] * 100) if row["cost_incl_vat"] else 0
+    row["roas"] = roas_pct(row["revenue"], row["cost_incl_vat"])
     return pd.DataFrame([row])[TARGETING_CORE_COLS]
 
 
@@ -7905,7 +7945,7 @@ def render_targeting_performance_page(audience: pd.DataFrame, creatives_fallback
         )
         if not new_df.empty:
             new_chart_df = new_df.sort_values("roas", ascending=False)
-            new_chart_df["roas_label"] = new_chart_df["roas"].map(lambda v: f"{v:.0f}%")
+            new_chart_df["roas_label"] = new_chart_df["roas"].map(roas_txt)
             fig_new = px.bar(
                 new_chart_df, x="channel", y="roas", text="roas_label",
                 labels={"channel": "매체", "roas": KOR_COLS["roas"]},
@@ -7920,7 +7960,7 @@ def render_targeting_performance_page(audience: pd.DataFrame, creatives_fallback
         )
         if not retarget_df.empty:
             re_chart_df = retarget_df.sort_values("roas", ascending=False)
-            re_chart_df["roas_label"] = re_chart_df["roas"].map(lambda v: f"{v:.0f}%")
+            re_chart_df["roas_label"] = re_chart_df["roas"].map(roas_txt)
             fig_re = px.bar(
                 re_chart_df, x="channel", y="roas", text="roas_label",
                 labels={"channel": "매체", "roas": KOR_COLS["roas"]},
@@ -8586,6 +8626,48 @@ def ga_signup_fail_text(dates, limit: int = 6) -> str:
         parts.append(f"{ds[i]:%m/%d}" if i == j else f"{ds[i]:%m/%d}~{ds[j]:%m/%d}")
         i = j + 1
     return ", ".join(parts[:limit]) + (f" 외 {len(parts) - limit}구간" if len(parts) > limit else "")
+
+
+# ── 회원가입 이벤트 이중 발화 경고(2026-12-17 후속 배치, sign_up 3안) ──────────────────────────
+# 기본 설정은 회원가입_신규 + sign_up을 **더해** 센다(이벤트 이름이 바뀌어도 하나는 잡히게 하는 보험).
+# 지금은 sign_up이 0건이라 문제없지만, 누가 GTM에서 sign_up을 켜면 같은 가입을 두 번 셀 수 있다.
+# 그래서 기간 안에 설정된 이벤트가 둘 이상 찍히면 '확인 필요'를 띄운다(서로 다른 가입 경로일 수도 있어 확정이 아님).
+@st.cache_data(ttl=21600, show_spinner=False)
+def _ga4_signup_event_counts(start: date, end: date) -> dict:
+    """기간의 설정된 회원가입 이벤트별 건수 {이벤트명: 건수}. 조회 실패는 예외로 올린다(6시간 캐시에 안 남게)."""
+    client, err = get_ga4_client()
+    prop = _ga4_property_id()
+    if client is None or not prop:
+        return {}
+    from google.analytics.data_v1beta.types import DateRange, Dimension, Metric, RunReportRequest
+    resp = client.run_report(RunReportRequest(
+        property=f"properties/{prop}", date_ranges=[DateRange(start_date=str(start), end_date=str(end))],
+        dimensions=[Dimension(name="eventName")], metrics=[Metric(name="eventCount")],
+        dimension_filter=_ga4_signup_filter(), limit=50))
+    return {r.dimension_values[0].value: float(r.metric_values[0].value or 0) for r in resp.rows}
+
+
+def ga_signup_double_fire(start, end) -> list:
+    """설정된 회원가입 이벤트 중 둘 이상이 이 기간에 찍혔으면 [(이벤트명, 건수), ...], 아니면 []."""
+    evs = _ga4_signup_events()
+    if len(evs) < 2 or start is None or end is None:
+        return []
+    try:
+        counts = _ga4_signup_event_counts(pd.Timestamp(start).date(), pd.Timestamp(end).date())
+    except Exception as e:
+        logger.warning("회원가입 이벤트별 건수 조회 실패(이중 발화 확인 건너뜀): %s", str(e)[:160])
+        return []
+    fired = [(e, float(counts.get(e, 0) or 0)) for e in evs if float(counts.get(e, 0) or 0) > 0]
+    return fired if len(fired) >= 2 else []
+
+
+def ga_signup_double_notice(fired) -> str:
+    """이중 발화 안내 — '확인 필요'(확정 아님)."""
+    bits = " · ".join(f"{e} {n:,.0f}건" for e, n in fired)   # st.info는 HTML을 안 그리므로 이스케이프 불필요
+    return (f"ℹ️ 회원가입 이벤트 확인 필요 — 이 기간에 설정된 가입 이벤트가 둘 이상 찍혔습니다({bits}). "
+            "대시보드는 이들을 더해 세므로 같은 가입을 두 번 셀 수 있습니다(서로 다른 가입 경로일 수도 있어 "
+            "이중 계상이 확정은 아닙니다). 채널 퍼널 리포트의 '회원가입 이벤트 확인'에서 가입 완료 페이지 "
+            "조회수와 대조해 주세요.")
 
 
 def _ga_signup_fail_notice(dates) -> str:
@@ -17693,6 +17775,9 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
         st.warning(_ga_signup_fail_notice(_su_fail))
         view = view.copy()
         view["_su_fail"] = True
+    _su_dbl = ga_signup_double_fire(start, min(end, kst_today()))
+    if _su_dbl:
+        st.info(ga_signup_double_notice(_su_dbl))
 
     _perf("성과:KPI 전")
     # ── 상단 KPI (구분별로 미리 만든다) ─────────────────────
@@ -24356,6 +24441,9 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
     _gc_su_fail_ch = ga_signup_fail_in("channel", start, end)
     if _gc_su_fail or _gc_su_fail_ch:
         st.warning(_ga_signup_fail_notice(sorted(set(_gc_su_fail) | set(_gc_su_fail_ch))))
+    _gc_su_dbl = ga_signup_double_fire(start, min(end, kst_today()))
+    if _gc_su_dbl:
+        st.info(ga_signup_double_notice(_gc_su_dbl))
 
     level = st.radio("보기 단위", ["소재", "타겟팅", "캠페인", "매체"],
                      horizontal=True, key="gc_level")
@@ -27717,6 +27805,10 @@ def render_ga_channel_funnel_page(
     _su_fail_prev = ga_signup_fail_in("channel", prev_start, prev_end)
     if _su_fail_now and is_new:
         st.warning(_ga_signup_fail_notice(_su_fail_now))
+    if is_new:
+        _su_dbl = ga_signup_double_fire(start, end)
+        if _su_dbl:
+            st.info(ga_signup_double_notice(_su_dbl))
     if _su_fail_now:
         _sign_kpi_html = (
             f'<div class="fv4-kpi-value"><span class="fv4-na">{GA_SIGNUP_FAIL_LABEL}</span></div>'
@@ -28149,6 +28241,8 @@ OPS_CREATIVE_MIN_SPEND = 50_000   # 소재 판단 보류 기준(performance-mark
 
 
 def _ops_kpi_status(roas: float) -> str:
+    if roas is None or pd.isna(roas):
+        return "판단 보류(광고비 없음)"
     if roas >= OPS_KPI_ROAS_HIGH:
         return "목표 초과 달성"
     if roas >= OPS_KPI_ROAS_LOW:
@@ -28159,6 +28253,8 @@ def _ops_kpi_status(roas: float) -> str:
 def _ops_fmt_pp(v: float) -> str:
     # 표(render_html_table)와 같은 색 규칙: ▲(상승)는 빨강, ▼(하락)는 파랑.
     # HTML 문자열이라 이 값을 쓰는 st.markdown 호출엔 반드시 unsafe_allow_html=True를 줘야 한다.
+    if v is None or pd.isna(v):          # ROAS 계산 불가(광고비 0) — 증감 없음
+        return ROAS_NA_TEXT
     color = "#d93025" if v >= 0 else "#1a73e8"
     arrow = "▲" if v >= 0 else "▼"
     return f'<span style="color:{color}">{arrow}{abs(v):,.0f}%p</span>'
@@ -28225,7 +28321,11 @@ def _ops_driver_sentence(cur, prev, cur_label: str, prev_label: str, roas_col: s
         eff_bits.append(f"객단가가 {_ops_fmt_pct(d_aov_pct)}({d_aov:+,.0f}원) {'상승' if d_aov_pct >= 0 else '하락'}")
 
     roas_verb = "상승" if d_roas_pp >= 0 else "하락"
-    if eff_bits:
+    if pd.isna(d_roas_pp):
+        # 한쪽 기간 ROAS가 계산 불가(광고비 0·매출>0)면 증감을 말하지 않는다
+        eff_sentence = (("다만 " + ", ".join(eff_bits) + "했고, ") if eff_bits else "") + \
+            f"{roas_label}는 광고비가 없는 기간이 있어 비교하지 않습니다."
+    elif eff_bits:
         eff_sentence = "다만 " + ", ".join(eff_bits) + f"한 영향으로 {roas_label}는 {_ops_fmt_pp(d_roas_pp)} {roas_verb}했습니다."
     else:
         eff_sentence = f"{roas_label}는 {_ops_fmt_pp(d_roas_pp)} {roas_verb}했습니다."
@@ -28382,7 +28482,7 @@ def render_ops_comment_monthly(monthly: pd.DataFrame, heading: str = "#### 💬 
     cur_roas, cur_garoas = cur.get("roas", 0), cur.get("ga_roas", 0)
     status = _ops_kpi_status(cur_garoas)
 
-    st.markdown(f"**{cur_label} GA-ROAS {cur_garoas:,.0f}%로 {status}** (자체 ROAS {cur_roas:,.0f}%, KPI {OPS_KPI_ROAS_LOW}~{OPS_KPI_ROAS_HIGH}%)")
+    st.markdown(f"**{cur_label} GA-ROAS {roas_txt(cur_garoas)}로 {status}** (자체 ROAS {roas_txt(cur_roas)}, KPI {OPS_KPI_ROAS_LOW}~{OPS_KPI_ROAS_HIGH}%)")
 
     body = []
     if cur_roas and cur_garoas and abs(cur_roas - cur_garoas) / max(cur_garoas, 1) > 0.3:
