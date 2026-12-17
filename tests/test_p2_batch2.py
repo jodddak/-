@@ -226,3 +226,142 @@ class P10RecordAndDisplay(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── #12 적재 정렬·검증·부분 데이터 배지 ─────────────────────────────────
+import re  # noqa: E402
+from unittest import mock  # noqa: E402
+
+
+class _FakeQuery:
+    def __init__(self, db, name):
+        self.db, self.name, self.orders, self.count = db, name, [], None
+
+    def select(self, *a, count=None, **k):
+        self.count = count
+        return self
+
+    def gte(self, *a):
+        return self
+
+    def order(self, col):
+        self.orders.append(col)
+        self.db.order_log.setdefault(self.name, []).append(col)
+        return self
+
+    def range(self, lo, hi):
+        self.lo, self.hi = lo, hi
+        return self
+
+    def execute(self):
+        data = self.db.page(self.name, self.lo, self.hi)
+
+        class R:
+            pass
+        r = R()
+        r.data = data
+        r.count = self.db.total(self.name) if self.count else None
+        return r
+
+
+class _FakeDB:
+    """rows: 표 내용. fail_lo: 이 오프셋 페이지는 늘 실패. shift_lo: 이 오프셋부터 한 줄 밀려 옴(겹침)."""
+
+    def __init__(self, rows, fail_lo=None, shift_lo=None):
+        self.rows, self.fail_lo, self.shift_lo, self.order_log = rows, fail_lo, shift_lo, {}
+
+    def total(self, name):
+        return len(self.rows)
+
+    def page(self, name, lo, hi):
+        if self.fail_lo is not None and lo == self.fail_lo:
+            raise RuntimeError("timeout (테스트)")
+        if self.shift_lo is not None and lo >= self.shift_lo:
+            lo, hi = lo - 1, hi - 1          # 받는 사이 앞에 한 줄이 끼어 경계가 밀린 상황
+        return [dict(r) for r in self.rows[lo:hi + 1]]
+
+    def table(self, name):
+        return _FakeQuery(self, name)
+
+
+def _ga_rows(n):
+    base = date(2026, 1, 1)
+    return [{"report_date": str(base + timedelta(days=i // 10)), "source_medium": f"s{i % 10}",
+             "user_type": "신규", "sessions": 1} for i in range(n)]
+
+
+class P12LoadOrderAndVerify(unittest.TestCase):
+    def setUp(self):
+        app._load_table_raw.clear()
+        app._load_partial_state().clear()
+
+    def tearDown(self):
+        app._load_table_raw.clear()
+        app._load_partial_state().clear()
+
+    def _load(self, db, name="ga_channel_daily"):
+        with _Patch(app, get_supabase_client=lambda: db), mock.patch("time.sleep", lambda *_: None):
+            app._load_table_raw.clear()
+            return app._load_table_uncached(name)
+
+    def test_every_table_has_primary_key_order(self):
+        missing = [t for t in app.TABLES if not app.LOAD_ORDER.get(t)]
+        self.assertEqual(missing, [])                                  # 정렬 없는 표 0개
+
+    def test_order_matches_saved_conflict_keys(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app.py"),
+                   encoding="utf-8").read()
+        calls = {}
+        for m in re.finditer(r'save_(?:table|then_prune)\(\s*"([a-z_]+)",', src):
+            # 호출 뒤 400자 안의 문자열 상수들 — 그중 하나가 on_conflict 키
+            calls.setdefault(m.group(1), set()).update(re.findall(r'"([a-z_,]+)"', src[m.end():m.end() + 400]))
+        calls.setdefault("ad_creative_daily", set()).add(app.AD_CREATIVE_KEY_ADSET)
+        checked = 0
+        for t, lits in calls.items():
+            if t not in app.LOAD_ORDER:
+                continue
+            self.assertIn(",".join(app.LOAD_ORDER[t]), lits, t)          # 저장 키 = 정렬 키
+            checked += 1
+        self.assertGreaterEqual(checked, 20)
+
+    def test_normal_load_unchanged(self):
+        rows = _ga_rows(2500)
+        db = _FakeDB(rows)
+        df = self._load(db)
+        self.assertEqual(len(df), 2500)
+        self.assertEqual(float(df["sessions"].sum()), 2500.0)          # 숫자 그대로
+        self.assertEqual(app.load_partial_badge_html(), "")             # 배지 없음
+        self.assertTrue(set(db.order_log["ga_channel_daily"])
+                        >= {"report_date", "source_medium", "user_type"})
+
+    def test_page_failure_turns_on_badge(self):
+        db = _FakeDB(_ga_rows(2500), fail_lo=1000)
+        df = self._load(db)
+        self.assertLess(len(df), 2500)
+        self.assertIn("ga_channel_daily", app._load_partial_state())
+        self.assertIn(app.LOAD_PARTIAL_LABEL, app.load_partial_badge_html())
+
+    def test_overlap_is_deduped_without_badge(self):
+        # 받는 사이 앞쪽에 행이 끼어 경계가 뒤로 밀림 → 같은 행이 두 번 온다. 하나만 남기면 다 받은 것.
+        db = _FakeDB(_ga_rows(2500), shift_lo=1000)
+        df = self._load(db)
+        key = ["report_date", "source_medium", "user_type"]
+        self.assertEqual(int(df.duplicated(subset=key).sum()), 0)      # 겹친 행은 한 번만
+        self.assertEqual(len(df), 2500)
+        self.assertEqual(app.load_partial_badge_html(), "")
+
+    def test_skipped_rows_turn_on_badge(self):
+        # 받는 사이 앞쪽 행이 지워져 경계가 앞으로 밀림 → 한 행을 못 받는다 → 부분 데이터
+        db = _FakeDB(_ga_rows(2500))
+        db.page = (lambda name, lo, hi, _r=db.rows:
+                   [dict(r) for r in _r[(lo + 1 if lo >= 1000 else lo):(hi + 2 if lo >= 1000 else hi + 1)]])
+        df = self._load(db)
+        self.assertEqual(len(df), 2499)
+        self.assertEqual(app._load_partial_state()["ga_channel_daily"]["got"], 2499)
+        self.assertIn(app.LOAD_PARTIAL_LABEL, app.load_partial_badge_html())
+
+    def test_verify_keeps_rows_with_null_keys(self):
+        rows = [{"report_date": "2026-01-01", "channel": "a", "creative": "x", "source": "s", "adset": None},
+                {"report_date": "2026-01-01", "channel": "a", "creative": "x", "source": "s", "adset": None}]
+        df = app._load_verify("ad_creative_daily", "ad_creative_daily", rows, 2)
+        self.assertEqual(len(df), 2)                                    # 키가 빈 행은 중복으로 안 봄

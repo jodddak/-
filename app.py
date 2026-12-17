@@ -1502,6 +1502,23 @@ LOAD_ORDER = {
     "daily_overview": ["report_date"],
     "channel_weekly": ["channel", "week_start"],
     "kakao_channel_message": ["sent_at"],
+    # 2026-12-17 리뷰 #12 — 나머지 표도 전부 기본키(= 저장할 때 쓰는 on_conflict 열)로 정렬한다.
+    # 지금은 대부분 1000행 미만이라 한 번에 오지만, 넘어가는 순간 페이지 경계가 흔들린다.
+    # 열이 아직 없는 옛 표면 아래 _load_table_raw가 정렬 없이 한 번 더 받는다(예전과 같음).
+    "weekly_overview": ["week_start"],
+    "monthly_overview": ["report_month"],
+    "channel_monthly": ["report_month", "channel"],
+    "channel_snapshot": ["as_of_month", "channel"],
+    "agency_notes": ["as_of_date"],
+    "utm_channel_map": ["source_medium"],
+    "channel_budget": ["scope", "channel", "year", "month"],
+    "channel_mix_budget": ["channel", "year", "month"],
+    "decision_log": ["decided_on", "channel", "action"],
+    "media_master": ["media"],
+    "ad_contract": ["channel", "start_date"],
+    "creative_alias": ["utm_name"],
+    "creative_status_manual": ["channel", "creative", "target"],
+    "budget_topup": ["scope", "label", "year", "month"],
 }
 
 
@@ -1531,10 +1548,39 @@ class _LoadFailed(Exception):
 
 
 class _IncompleteLoad(Exception):
-    """표를 끝까지 못 받았다 — 받은 만큼(rows)을 들고 나온다. 캐시에 안 남기려고 예외로 올린다."""
-    def __init__(self, rows, total):
+    """표를 끝까지 못 받았다 — 받은 만큼(rows)을 들고 나온다. 캐시에 안 남기려고 예외로 올린다.
+    dup: 적재 뒤 검증에서 지운 기본키 중복 행 수(페이지 경계가 밀려 같은 행이 두 번 온 것)."""
+    def __init__(self, rows, total, dup: int = 0):
         super().__init__(f"{len(rows)}/{total}")
-        self.rows, self.total = rows, total
+        self.rows, self.total, self.dup = rows, total, int(dup or 0)
+
+
+def _load_verify(name: str, order_name: str, rows: list, total) -> pd.DataFrame:
+    """적재 뒤 검증(리뷰 #12). ① 기본키가 같은 행이 두 번 왔으면(받는 사이 행이 끼거나 빠져 페이지
+    경계가 밀린 것) 하나만 남긴다 — DB는 기본키가 유일하므로 겹친 건 전부 적재 중에 생긴 것이다.
+    키 열이 하나라도 빈 행은 건드리지 않는다. ② 남은 행 수가 첫 응답의 전체 행 수보다 적으면
+    끝까지 못 받은 것 — _IncompleteLoad로 올려 캐시에 남기지 않고 화면에 '부분 데이터'를 띄운다."""
+    df = pd.DataFrame(rows)
+    if order_name == "__noorder__":
+        keys = []
+    elif order_name.endswith("#fb"):
+        keys = LOAD_ORDER_FALLBACK.get(name, [])
+    else:
+        keys = LOAD_ORDER.get(name, [])
+    n_dup = 0
+    if keys and not df.empty and all(k in df.columns for k in keys):
+        dup = df.duplicated(subset=keys, keep="first") & df[keys].notna().all(axis=1)
+        n_dup = int(dup.sum())
+        if n_dup:
+            logger.warning("적재 검증: '%s' 기본키 중복 %d행 제거(페이지 경계 밀림)", name, n_dup)
+            df = df[~dup].reset_index(drop=True)
+    try:
+        _tot = int(total) if total not in (None, "", "?") else None
+    except (TypeError, ValueError):
+        _tot = None
+    if _tot is not None and len(df) < _tot:
+        raise _IncompleteLoad(df.to_dict("records"), _tot, n_dup)
+    return df
 
 
 def _load_page(client, table_name, page, since=None, name=None):
@@ -1568,6 +1614,7 @@ def _load_table_raw(name: str) -> pd.DataFrame:
         return _local_store().get(name, pd.DataFrame()).copy()
 
     table_name = TABLES[name]
+    base_name = name                 # 아래에서 name이 정렬 폴백용(#fb·__noorder__)으로 바뀐다
     max_days = LOAD_MAX_DAYS.get(name)
     since = (kst_today() - timedelta(days=max_days)).isoformat() if max_days else None
 
@@ -1627,7 +1674,10 @@ def _load_table_raw(name: str) -> pd.DataFrame:
             for pg in range(1, n_pages):
                 rows.extend(got.get(pg, []))
             if len(rows) >= int(total):
-                return pd.DataFrame(rows)
+                try:
+                    return _load_verify(base_name, name, rows, total)
+                except _IncompleteLoad:
+                    pass                      # 중복을 빼니 모자라다 — 아래 순차 방식으로 다시
             rows = list(first.data or [])   # 모자라면 아래 순차 방식으로 다시
         except Exception:
             rows = list(first.data or [])   # 병렬이 막히면 아래 순차 방식으로 다시
@@ -1643,7 +1693,7 @@ def _load_table_raw(name: str) -> pd.DataFrame:
         if len(chunk) < LOAD_PAGE_SIZE:
             break
         page += 1
-    return pd.DataFrame(rows)
+    return _load_verify(base_name, name, rows, total)
 
 
 
@@ -1691,6 +1741,35 @@ def _lt_memo() -> dict:
 
 def _lt_memo_reset():
     _lt_memo().clear()
+    _load_partial_state().clear()
+
+
+# ── 부분 데이터 배지(리뷰 #12) ── 이번 실행(rerun)에서 끝까지 못 받은 표. 사이드바에 배지로 모아 보인다.
+LOAD_PARTIAL_LABEL = "부분 데이터"
+
+
+def _load_partial_state() -> dict:
+    m = getattr(_LT_LOCAL, "partial", None)
+    if m is None:
+        m = {}
+        _LT_LOCAL.partial = m
+    return m
+
+
+def _load_partial_mark(name: str, got: int, total, dup: int = 0) -> None:
+    _load_partial_state()[name] = {"got": int(got), "total": total, "dup": int(dup or 0)}
+
+
+def load_partial_badge_html() -> str:
+    """이번 실행에 부분 적재된 표가 있으면 배지 HTML, 없으면 ''."""
+    st_ = _load_partial_state()
+    if not st_:
+        return ""
+    items = " · ".join(
+        f"{_esc(n)} {v['got']:,}/{_esc(v['total'])}행" for n, v in sorted(st_.items()))
+    return ('<div style="margin:6px 0;padding:6px 10px;border-radius:8px;background:#FFF4E0;'
+            'border:1px solid #F4B860;color:#8A4B00;font-size:12px;font-weight:700">'
+            f'🟠 {LOAD_PARTIAL_LABEL}<div style="font-weight:500;margin-top:2px">{items}</div></div>')
 
 
 def _in_st_run() -> bool:
@@ -1741,9 +1820,13 @@ def _load_table_uncached(name: str) -> pd.DataFrame:
             pass
     except _IncompleteLoad as e:
         df = pd.DataFrame(e.rows)
+        _load_partial_mark(name, len(e.rows), e.total, getattr(e, "dup", 0))
         try:
-            st.warning(f"'{name}' 표를 끝까지 못 받았습니다({len(e.rows):,}/{e.total}행) — 최근 날짜가 "
-                       "빠져 보일 수 있습니다. 사이드바 🔄 새로고침을 눌러주세요.")
+            st.warning(f"🟠 **{LOAD_PARTIAL_LABEL}** — '{name}' 표를 끝까지 못 받았습니다"
+                       f"({len(e.rows):,}/{e.total}행"
+                       + (f", 겹쳐 온 {e.dup:,}행 제외" if getattr(e, "dup", 0) else "")
+                       + ") — 이 표를 쓰는 숫자가 실제보다 작거나 최근 날짜가 빠져 보일 수 있습니다. "
+                       "사이드바 🔄 새로고침을 눌러주세요.")
         except Exception:
             pass
     if (name in ("ga_channel_daily", "ga_creative_daily")
@@ -29253,6 +29336,9 @@ def main():
     else:
         render_sidebar_brand()
     render_auth_sidebar()
+    # 이번 실행에서 끝까지 못 받은 표가 있으면 여기(사이드바 위쪽)에 '부분 데이터' 배지를 단다(리뷰 #12).
+    # 표는 화면을 그리면서 읽으므로 자리만 먼저 잡고, 다 그린 뒤 채운다.
+    _partial_slot = st.sidebar.empty()
     _perf("로그인·사이드바")
 
     # 어느 페이지를 보든 모든 테이블을 다 불러오면 화면 전환·정렬·날짜 변경 같은 사소한 조작마다
@@ -29382,6 +29468,12 @@ def main():
         render_account_page()
     elif page in NAV_PAGES_COMING_SOON:
         render_coming_soon(page)
+    try:
+        _pb = load_partial_badge_html()
+        if _pb:
+            _partial_slot.markdown(_pb, unsafe_allow_html=True)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

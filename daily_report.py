@@ -835,7 +835,7 @@ def main():
                           ["report_date", "channel", "source"])
     ga_daily = load_table(client, "ga_channel_daily", since,
                           ["report_date", "source_medium", "user_type"])
-    master = load_table(client, "media_master")
+    master = load_table(client, "media_master", None, ["media"])   # 기본키 정렬(리뷰 #12)
 
     if master.empty:
         raise SystemExit(
