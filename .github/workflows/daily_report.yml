@@ -80,7 +80,9 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          # Streamlit Cloud(대시보드)와 같은 3.14 — requirements.txt 고정 버전(numpy 2.5.5 등)이 3.12 이상만 지원.
+          # 3.11로 두면 '필요한 것 설치'에서 막혀 메일이 안 나간다(2026-12-16~17 실제 발생).
+          python-version: "3.14"
 
       - name: 필요한 것 설치
         # 동기화가 app.py를 그대로 불러 쓰므로 대시보드와 같은 패키지를 깐다
