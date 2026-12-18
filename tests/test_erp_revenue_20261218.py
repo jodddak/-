@@ -133,3 +133,56 @@ class Card(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class YearToDate(unittest.TestCase):
+    """연간 누적 = (1~11월 기준값 + 12월 광고비) ÷ (1~11월 기준값 매출 + 12월 ERP 매출), 브검 제외."""
+
+    def setUp(self):
+        app._lt_memo().clear()
+
+    def _budget(self):
+        return pd.DataFrame([
+            {"scope": "자사몰", "channel": app.ERP_YTD_MONTH, "year": 2026, "month": 0, "budget_cost": 11},
+            {"scope": "자사몰", "channel": app.ERP_YTD_REV, "year": 2026, "month": 0, "budget_cost": 3_071_519_168},
+            {"scope": "자사몰", "channel": app.ERP_YTD_SPEND, "year": 2026, "month": 0, "budget_cost": 407_661_168},
+        ])
+
+    def test_matches_excel_h27(self):
+        s = pd.Series({date(2026, 12, d): v for d, v in [(1, 200_000_000.0), (17, 8_298_682.0)]}
+                      | {date(2026, 12, d): 0.0 for d in range(2, 17)})
+        dec = pd.DataFrame([{"구분": "자사몰", "매체": "메타", "비용": 33_469_787.0},
+                            {"구분": "자사몰", "매체": "네이버 브랜드검색광고", "비용": 436_333.0}])
+        with mock.patch.object(app, "erp_rev_daily", lambda *a, **k: s):
+            info = app.erp_ytd_ratio(None, None, None, None, self._budget(), today=date(2026, 12, 18),
+                                     reuse=(date(2026, 12, 1), date(2026, 12, 17), dec))
+        self.assertEqual(info["last"], date(2026, 12, 17))
+        self.assertAlmostEqual(info["rev"], 3_279_817_850)
+        self.assertAlmostEqual(info["spend"], 441_130_955)          # 브검 436,333 제외
+        self.assertEqual(f"{info['ratio']:.1f}", "13.4")
+        html = app._cp_erp_ytd_card(info)
+        self.assertIn("13.4%", html)
+        self.assertIn("1/1~12/17", html)
+
+    def test_no_base_uses_erp_from_jan1(self):
+        s = pd.Series({date(2027, 1, 1): 10_000_000.0, date(2027, 1, 2): 10_000_000.0})
+        called = {}
+
+        def fake_frame(ad, ga, mst, mix, bud, start, end):
+            called["range"] = (start, end)
+            return (pd.DataFrame([{"구분": "자사몰", "매체": "메타", "비용": 3_000_000.0}]), {}, {}, {}, 1)
+        with mock.patch.object(app, "erp_rev_daily", lambda *a, **k: s), \
+                mock.patch.object(app, "_cp_media_frame", fake_frame), \
+                mock.patch.object(app, "load_table", lambda n: pd.DataFrame()):
+            info = app.erp_ytd_ratio(None, None, None, None, None, today=date(2027, 1, 3))
+        self.assertEqual(called["range"], (date(2027, 1, 1), date(2027, 1, 2)))
+        self.assertAlmostEqual(info["ratio"], 15.0)
+        self.assertIsNone(info["base"])
+
+    def test_save_rows(self):
+        saved = {}
+        with mock.patch.object(app, "save_table", lambda n, df, oc, src: saved.setdefault("df", df) is not None and 3):
+            app.save_erp_ytd_base(2026, 11, 3_071_519_168, 407_661_168)
+        b = app.erp_ytd_base(2026, saved["df"])
+        self.assertEqual(b, {"month": 11, "rev": 3_071_519_168, "spend": 407_661_168})
+        self.assertTrue(saved["df"]["channel"].str.startswith("__").all())
