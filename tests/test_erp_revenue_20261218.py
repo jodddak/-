@@ -104,6 +104,8 @@ class Card(unittest.TestCase):
         self.assertFalse(info["partial"])
         html = app._cp_erp_card(info)
         self.assertIn("10.0%", html)
+        self.assertIn("자사몰 12월 매출/광고비 비율", html)
+        self.assertIn("12/1~12/10 매출 ₩100,000,000 · 목표 14%", html)
         self.assertNotIn("B0431A", html)                     # 14% 이하라 빨간색 아님
 
     def test_partial_period_recomputes_spend_to_last_day(self):
@@ -121,7 +123,7 @@ class Card(unittest.TestCase):
         self.assertAlmostEqual(info["ratio"], 20.0)
         self.assertTrue(info["partial"])
         html = app._cp_erp_card(info)
-        self.assertIn("12/8까지", html)
+        self.assertIn("12/1~12/8 매출 ₩40,000,000 · 목표 14%", html)
         self.assertIn("B0431A", html)                        # 14% 넘으면 빨간색
 
     def test_no_erp(self):
@@ -129,6 +131,8 @@ class Card(unittest.TestCase):
             self.assertIsNone(app._cp_erp_ratio(self._df(), None, None, None, None, None,
                                                 date(2026, 12, 1), date(2026, 12, 10)))
         self.assertIn("ERP 매출 미입력", app._cp_erp_card(None))
+        self.assertIn("자사몰 12월 매출/광고비 비율",
+                      app._cp_erp_card(None, date(2026, 12, 1), date(2026, 12, 17)))
 
 
 if __name__ == "__main__":
@@ -162,7 +166,8 @@ class YearToDate(unittest.TestCase):
         self.assertEqual(f"{info['ratio']:.1f}", "13.4")
         html = app._cp_erp_ytd_card(info)
         self.assertIn("13.4%", html)
-        self.assertIn("1/1~12/17", html)
+        self.assertIn("자사몰 연간 누적 매출/광고비 비율", html)
+        self.assertIn("1/1~12/17 매출 ₩3,279,817,850 · 목표 14%", html)
 
     def test_no_base_uses_erp_from_jan1(self):
         s = pd.Series({date(2027, 1, 1): 10_000_000.0, date(2027, 1, 2): 10_000_000.0})

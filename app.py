@@ -17885,7 +17885,8 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
           f'<div class="cp-kpi"><div class="k">GA 구매매출</div><div class="v">{_cp_won(tot_rev)}</div>'
           f'<div class="s">구매 {_cp_int(tot_conv)}건</div></div>'
           # 자사몰 광고비 비율(브검 제외 ÷ ERP 매출, 목표 14%) — TOTAL·자사몰 탭에만(2026-12-18 요청)
-          + (_cp_erp_card(_erp_info) + _cp_erp_ytd_card(_erp_ytd) if scope_f in ("전체", "자사몰") else "")
+          + (_cp_erp_card(_erp_info, start, end) + _cp_erp_ytd_card(_erp_ytd)
+             if scope_f in ("전체", "자사몰") else "")
           + '</div></div>')
       return _head, _cards, tot_cost, tot_rev, tot_conv, _mixed_out
 
@@ -19218,7 +19219,7 @@ def _cp_erp_ratio(df, ad_spend, ga_daily, mst, channel_mix, budget, start: date,
     miss = [start + timedelta(days=i) for i in range((last - start).days + 1)
             if start + timedelta(days=i) not in s.index]
     return {"spend": spend, "rev": rev, "ratio": (spend / rev * 100) if rev > 0 else None,
-            "last": last, "partial": last < end, "missing": miss}
+            "start": start, "last": last, "partial": last < end, "missing": miss}
 
 
 # ── 연간 누적 자사몰 광고비 비율 (2026-12-18 요청) ──────────────────────────────
@@ -19311,7 +19312,7 @@ def _cp_erp_ytd_card(info) -> str:
     if not info or info.get("ratio") is None:
         why = (f"ERP 매출 빠진 날 {len(info['missing'])}일 · 기준값 확인" if info and info.get("missing")
                else "기준값·ERP 매출 미입력")
-        return ('<div class="cp-kpi"><div class="k">연간 누적 광고비 비율</div><div class="v">—</div>'
+        return (f'<div class="cp-kpi"><div class="k">{ERP_YTD_TITLE}</div><div class="v">—</div>'
                 f'<div class="s">{why}</div></div>')
     r = info["ratio"]
     col = "color:#B0431A" if r > tgt else ""
@@ -19321,9 +19322,9 @@ def _cp_erp_ytd_card(info) -> str:
            f"{info['spend']:,.0f}원 ÷ 자사몰 매출 {info['rev']:,.0f}원"
            + (f" — 1~{b['month']}월은 기준값(매출 {b['rev']:,.0f} · 광고비 {b['spend']:,.0f}), "
               f"이후는 ERP 일매출·대시보드 광고비" if b else " — ERP 일매출·대시보드 광고비"))
-    return (f'<div class="cp-kpi" title="{tip}"><div class="k">연간 누적 광고비 비율</div>'
+    return (f'<div class="cp-kpi" title="{tip}"><div class="k">{ERP_YTD_TITLE}</div>'
             f'<div class="v" style="{col}">{r:.1f}%</div>'
-            f'<div class="s">1/1~{info["last"].month}/{info["last"].day} · 목표 {tgt:.0f}%{note}</div></div>')
+            f'<div class="s">{_erp_card_sub(date(info["year"], 1, 1), info["last"], info["rev"])}{note}</div></div>')
 
 
 def _erp_ytd_input(year: int):
@@ -19355,21 +19356,36 @@ def _erp_ytd_input(year: int):
                    f"({base['spend'] / base['rev'] * 100:.2f}%)")
 
 
-def _cp_erp_card(info) -> str:
+# 카드 제목·아래 줄은 월 카드와 연간 카드가 같은 꼴로 읽히게 맞춘다(2026-12-18 요청):
+#   제목 '자사몰 12월 매출/광고비 비율' · '자사몰 연간 누적 매출/광고비 비율'
+#   아래 줄 '{기간} 매출 ₩… · 목표 14%' (기간은 ERP 매출이 있는 마지막 날까지)
+ERP_YTD_TITLE = "자사몰 연간 누적 매출/광고비 비율"
+
+
+def _erp_month_title(start: date, last: date) -> str:
+    if start and last and (start.year, start.month) == (last.year, last.month):
+        return f"자사몰 {start.month}월 매출/광고비 비율"
+    return "자사몰 기간 매출/광고비 비율"
+
+
+def _erp_card_sub(start: date, last: date, rev: float) -> str:
+    return (f"{start.month}/{start.day}~{last.month}/{last.day} 매출 {_cp_won(rev)} · "
+            f"목표 {BR_AD_RATIO_TARGET * 100:.0f}%")
+
+
+def _cp_erp_card(info, start: date = None, end: date = None) -> str:
     tgt = BR_AD_RATIO_TARGET * 100
     if not info:
-        return ('<div class="cp-kpi"><div class="k">자사몰 광고비 비율</div><div class="v">—</div>'
+        return (f'<div class="cp-kpi"><div class="k">{_erp_month_title(start, end)}</div><div class="v">—</div>'
                 '<div class="s">ERP 매출 미입력 · 예산 관리에서 입력</div></div>')
     r = info["ratio"]
     col = "color:#B0431A" if (r is not None and r > tgt) else ""
-    note = f" · {info['last'].month}/{info['last'].day}까지" if info["partial"] else ""
-    if info["missing"]:
-        note += f" · 빠진 날 {len(info['missing'])}일"
+    note = f" · 빠진 날 {len(info['missing'])}일" if info["missing"] else ""
     tip = (f"자사몰 광고비(브랜드검색 제외) {info['spend']:,.0f}원 ÷ ERP 매출 {info['rev']:,.0f}원"
            f" ({ERP_REV_SCREEN})")
-    return (f'<div class="cp-kpi" title="{tip}"><div class="k">자사몰 광고비 비율</div>'
+    return (f'<div class="cp-kpi" title="{tip}"><div class="k">{_erp_month_title(info["start"], info["last"])}</div>'
             f'<div class="v" style="{col}">{f"{r:.1f}%" if r is not None else "—"}</div>'
-            f'<div class="s">ERP 매출 {_cp_won(info["rev"])} · 목표 {tgt:.0f}%{note}</div></div>')
+            f'<div class="s">{_erp_card_sub(info["start"], info["last"], info["rev"])}{note}</div></div>')
 
 
 
@@ -19418,7 +19434,7 @@ def _br_own_ratio_block(ad_spend: pd.DataFrame, ref: date, cur: pd.DataFrame, bu
         f'<div class="cp-kpi"><div class="k">{per} 자사몰 광고비</div>'
         f'<div class="v">{_cp_won(spend) if day else "—"}</div>'
         f'<div class="s">자사몰 매체 소진 · 브랜드검색(정액) 제외</div></div>'
-        f'<div class="cp-kpi"><div class="k">광고비 비율</div>'
+        f'<div class="cp-kpi"><div class="k">자사몰 {ref.month}월 매출/광고비 비율</div>'
         f'<div class="v" style="{"color:#B0431A" if ratio and ratio > tgt else ""}">'
         f'{f"{ratio:.1f}%" if ratio is not None else "—"}</div>'
         f'<div class="s">광고비 ÷ 매출 · 목표 {tgt:.0f}%</div></div>'
@@ -19432,7 +19448,7 @@ def _br_own_ratio_block(ad_spend: pd.DataFrame, ref: date, cur: pd.DataFrame, bu
             f'<div class="s">{"1~" + str(_y["base"]["month"]) + "월 기준값 + 이후 ERP 일매출" if _y.get("base") else "ERP 일매출"}</div></div>'
             f'<div class="cp-kpi"><div class="k">{_yp} 자사몰 광고비</div><div class="v">{_cp_won(_y["spend"])}</div>'
             '<div class="s">브랜드검색 제외 · VAT 포함</div></div>'
-            f'<div class="cp-kpi"><div class="k">연간 누적 광고비 비율</div>'
+            f'<div class="cp-kpi"><div class="k">{ERP_YTD_TITLE}</div>'
             f'<div class="v" style="{"color:#B0431A" if _y["ratio"] > tgt else ""}">{_y["ratio"]:.1f}%</div>'
             f'<div class="s">광고비 ÷ 매출 · 목표 {tgt:.0f}%'
             + (f' · 빠진 날 {len(_y["missing"])}일' if _y["missing"] else '') + '</div></div>'
@@ -19594,7 +19610,7 @@ def render_budget_realloc_page(ad_spend, ga_daily, channel_mix, budget=None,
         f'<div class="v">{elapsed:.0f}%</div>'
         f'<div class="s">{ref.month}/1~{end.month}/{end.day} · '
         f'{last_day.day}일 중 {days_done}일</div></div>'
-        + (f'<div class="cp-kpi"><div class="k">누적 광고비 비율</div>'
+        + (f'<div class="cp-kpi"><div class="k">{ERP_YTD_TITLE if _ytd_sub else "누적 광고비 비율"}</div>'
            f'<div class="v">{ratio*100:.1f}%</div>'
            f'<div class="s">{_ytd_sub or ""}목표 {BR_AD_RATIO_TARGET*100:.0f}% · '
            f'{"초과" if ratio > BR_AD_RATIO_TARGET else "여유"} '
