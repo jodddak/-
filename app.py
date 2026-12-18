@@ -22,6 +22,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 import urllib.parse
 from functools import lru_cache
 from datetime import date, datetime, timedelta
@@ -20253,6 +20254,81 @@ def _gc_ga_channel(channel, campaign) -> str:
 
 GC_IMAGE_FOLDER = "ga_creative"
 
+# ── 매체별 소재 이미지 (2026-12-18) ──
+# 같은 소재명이라도 매체마다 배너 디자인이 다르다(GFA용은 가운데 큰 가격, 메타용은 왼쪽 아래
+# 제목+카피). 이름이 같으니 예전엔 한 장이 모든 매체 탭에 똑같이 붙었다.
+# 파일명 끝에 '(GFA)'·'(메타)'처럼 매체를 붙여 올리면 **그 매체 탭에서만** 그 이미지를 쓴다.
+# 소재명은 그대로 두고(꼬리표는 떼고), Storage 경로에만 '__m-gfa'처럼 매체 표시를 붙인다.
+# 꼬리표 없이 올린 이미지는 예전처럼 모든 매체에 공통으로 쓰고, 매체 이미지가 있으면 그게 먼저다.
+_IMG_MEDIA_WORDS = {
+    "gfa": ("gfa", "지에프에이", "네이버gfa"),
+    "meta": ("메타", "meta", "fb", "facebook", "페이스북", "페북", "인스타", "인스타그램", "instagram"),
+    "kakao": ("카카오", "카카오모먼트", "모먼트", "kakao", "kakaomoment"),
+    "criteo": ("크리테오", "criteo"),
+    "google": ("구글", "google", "pmax", "p-max"),
+    "adboost": ("애드부스트", "adboost", "advoost"),
+    "mans": ("맨즈탭", "manstab"),
+}
+_IMG_MEDIA_LABEL = {"gfa": "GFA", "meta": "메타", "kakao": "카카오모먼트", "criteo": "크리테오",
+                    "google": "구글", "adboost": "애드부스트", "mans": "맨즈탭"}
+
+
+def _img_media_word(w) -> str:
+    """'GFA'·'메타' 같은 꼬리표 한 단어 → 매체 코드('gfa'·'meta'). 매체가 아니면 None."""
+    s = re.sub(r"\s+", "", str(w or "")).lower()
+    for fam, words in _IMG_MEDIA_WORDS.items():
+        if s in words:
+            return fam
+    return None
+
+
+def _split_img_media_tag(stem) -> tuple:
+    """이미지 파일명(확장자 뺀 것)에서 끝의 매체 꼬리표를 뗀다.
+
+        '261218_울발마칸체크코트(GFA)'   → ('261218_울발마칸체크코트', 'gfa')
+        '261218_울발마칸체크코트 (메타)' → ('261218_울발마칸체크코트', 'meta')
+        '261218_울발마칸체크코트_GFA'    → ('261218_울발마칸체크코트', 'gfa')
+        '260807_수피마티셔츠'            → ('260807_수피마티셔츠', None)
+
+    괄호 안이 매체가 아니면('(수정)' 등) 소재명의 일부로 그대로 둔다.
+    """
+    s = unicodedata.normalize("NFC", str(stem or "")).strip()
+    for pat in (r"^(.*?)[\s_\-]*[\(\[（［]\s*([^\)\]）］]+?)\s*[\)\]）］]\s*$",
+                r"^(.*?)[\s_\-]+([0-9A-Za-z가-힣\-]+)$"):
+        m = re.match(pat, s)
+        if m and m.group(1).strip():
+            fam = _img_media_word(m.group(2))
+            if fam:
+                return m.group(1).strip(), fam
+    return s, None
+
+
+def _img_media_families(tab) -> list:
+    """소재별 성과 탭 이름 → 먼저 찾아볼 매체 이미지 코드(앞이 우선).
+    애드부스트는 GFA 상품이라 애드부스트용이 없으면 GFA용을 쓴다."""
+    t = str(tab or "")
+    if t == ADBOOST_TAB or "애드부스트" in t:
+        return ["adboost", "gfa"]
+    if "GFA" in t.upper():
+        return ["gfa"]
+    if t.startswith("메타"):
+        return ["meta"]
+    if "카카오" in t:
+        return ["kakao"]
+    if "크리테오" in t:
+        return ["criteo"]
+    if "구글" in t:
+        return ["google"]
+    if "맨즈탭" in t:
+        return ["mans"]
+    return []
+
+
+def _img_store_name(name_key: str, fam=None) -> str:
+    """Storage 파일 이름(확장자 제외). 매체 이미지는 뒤에 '__m-<매체>'를 붙인다."""
+    base = _safe_storage_name(name_key)
+    return f"{base}__m-{fam}" if fam else base
+
 
 def _gc_image_keys(row) -> list:
     """GA 소재 한 줄에서 이미지 매칭에 쓸 후보 키를 우선순위대로 만든다.
@@ -20333,7 +20409,9 @@ def upload_ga_creative_images(files) -> tuple:
     urls, errors = {}, []
     for f in files:
         stem = str(getattr(f, "name", "")).rsplit(".", 1)
-        name_key = _creative_image_key(stem[0])
+        # 파일명 끝의 '(GFA)'·'(메타)'는 매체 표시다 — 소재명에서 떼고 경로에만 남긴다.
+        _base, _fam = _split_img_media_tag(stem[0])
+        name_key = _creative_image_key(_base)
         ext = "jpeg"          # 아래에서 정사각 JPEG으로 맞춰 올린다
         try:
             data = f.getvalue() if hasattr(f, "getvalue") else f.read()
@@ -20345,12 +20423,15 @@ def upload_ga_creative_images(files) -> tuple:
                 ext = (stem[1].lower() if len(stem) > 1 else "png")
                 if ext == "jpg":
                     ext = "jpeg"
-            path = f"{GC_IMAGE_FOLDER}/{_safe_storage_name(name_key)}.{ext}"
+            path = f"{GC_IMAGE_FOLDER}/{_img_store_name(name_key, _fam)}.{ext}"
             client.storage.from_(CREATIVE_IMAGE_BUCKET).upload(
                 path, data, {"content-type": f"image/{ext}", "upsert": "true"})
             _u = client.storage.from_(CREATIVE_IMAGE_BUCKET).get_public_url(path)
             _sep = "&" if "?" in _u else "?"
-            urls[name_key] = f"{_u}{_sep}v={int(time.time())}"   # 캐시 무효화
+            # 매체 이미지는 '소재명 (GFA)'로 돌려준다 — 공통 이미지(소재명만)와 섞이지 않게.
+            # name_key에는 공백이 없으므로 공백 유무로 둘을 가를 수 있다.
+            _k = f"{name_key} ({_IMG_MEDIA_LABEL[_fam]})" if _fam else name_key
+            urls[_k] = f"{_u}{_sep}v={int(time.time())}"   # 캐시 무효화
         except Exception as e:
             if len(errors) < 3:
                 errors.append(f"{getattr(f, 'name', '?')}: {e}")
@@ -20372,11 +20453,20 @@ def _gc_stored_image_index() -> dict:
     client = get_supabase_client()
     if client is None:
         return {}
+    # 한 번에 1000개까지만 오므로 끝까지 넘겨 읽는다. 예전엔 첫 1000개에서 잘려서
+    # 이름순으로 뒤에 오는(최근) 소재 이미지가 '이미지 없음'으로 보였다(2026-12-18 1000장 도달).
+    items, _page = [], 1000
     try:
-        items = client.storage.from_(CREATIVE_IMAGE_BUCKET).list(
-            GC_IMAGE_FOLDER, {"limit": 1000, "sortBy": {"column": "name", "order": "asc"}})
+        for _off in range(0, _page * 30, _page):
+            _got = client.storage.from_(CREATIVE_IMAGE_BUCKET).list(
+                GC_IMAGE_FOLDER, {"limit": _page, "offset": _off,
+                                  "sortBy": {"column": "name", "order": "asc"}}) or []
+            items.extend(_got)
+            if len(_got) < _page:
+                break
     except Exception:
-        return {}
+        if not items:
+            return {}
     out = {}
     for it in (items or []):
         if isinstance(it, dict):
@@ -20405,8 +20495,11 @@ def _gc_stored_image_index() -> dict:
     return {k: v[1] for k, v in out.items()}
 
 
-def _gc_pick_image(row, img_map: dict, store_idx: dict):
+def _gc_pick_image(row, img_map: dict, store_idx: dict, tab=None):
     """소재 한 줄에 붙일 이미지 URL. **Storage 것을 먼저** 본다.
+
+    tab(소재별 성과의 매체 탭)을 주면 그 매체용으로 올린 이미지('…(GFA).jpg')를 가장 먼저
+    찾는다. 매체용이 없을 때만 아래 공통 이미지 순서로 내려간다.
 
     순서를 뒤집은 이유: Storage에는 매체 API에서 받아 정사각 1200×1200으로 맞춰둔
     이미지와 직접 올린 이미지가 들어간다. 대행사 리포트 엑셀에 박혀 온 이미지는
@@ -20434,7 +20527,16 @@ def _gc_pick_image(row, img_map: dict, store_idx: dict):
         m = re.match(r"^(.*?)_?(정방형|직각형|가로형|세로형)$", k)
         if m and m.group(1):
             _alt.append(m.group(1))
-    for ks in (keys, [a for a in dict.fromkeys(_alt) if a not in keys]):
+    _key_sets = (keys, [a for a in dict.fromkeys(_alt) if a not in keys])
+    # 매체용 이미지가 있으면 그게 이긴다 — 같은 소재명이라도 GFA 탭엔 GFA 배너, 메타 탭엔 메타 배너.
+    if store_idx:
+        for fam in _img_media_families(tab):
+            for ks in _key_sets:
+                for k in ks:
+                    hit = store_idx.get(_img_store_name(k, fam))
+                    if hit:
+                        return hit
+    for ks in _key_sets:
         if store_idx:
             for k in ks:
                 hit = store_idx.get(_safe_storage_name(k))
@@ -24925,7 +25027,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
 
     def _img_upload_panel():
         with st.expander("🖼️ 소재 이미지 추가 업로드 — 파일명을 소재명으로 "
-                         "(예: 260807_수피마티셔츠.jpg)"):
+                         "(예: 260807_수피마티셔츠.jpg · 매체별은 260807_수피마티셔츠(GFA).jpg)"):
             # 반영이 끝나면 올린 파일 목록을 비운다 — 업로더는 key가 바뀌어야 비워지므로
             # 회차 번호를 key에 붙여 하나 올린다. 결과 문구는 rerun 뒤에도 보이게 따로 남긴다.
             _n_up = int(st.session_state.get("gc_img_up_n", 0))
@@ -24938,7 +25040,10 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             if ups and st.button("업로드하고 반영", key="gc_img_btn"):
                 urls, errs = upload_ga_creative_images(ups)
                 if urls:
-                    st.session_state.setdefault("gc_img_extra", {}).update(urls)
+                    # 매체별 이미지('소재명 (GFA)')는 Storage 목록으로만 붙인다 — 공통 목록에
+                    # 넣으면 그 매체가 아닌 탭에도 붙어버린다.
+                    st.session_state.setdefault("gc_img_extra", {}).update(
+                        {k: v for k, v in urls.items() if " " not in k})
                     _gc_stored_image_index.clear()   # 방금 올린 것이 바로 목록에 잡히게
                     st.session_state.pop(f"gc_img_up_{_n_up}", None)
                     st.session_state["gc_img_up_n"] = _n_up + 1
@@ -24954,6 +25059,13 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 "대행사 리포트에 있던 소재는 이미 올라가 있어 다시 주실 필요 없습니다. "
                 "표에서 **이미지 없음**으로 뜨는 것만 채우시면 됩니다. "
                 f"현재 직접 올려둔 이미지 {len(store_idx)}장."
+            )
+            st.caption(
+                "**매체마다 배너가 다를 때** — 파일명 끝에 매체를 붙이세요: "
+                "`261218_울발마칸체크코트(GFA).jpg`, `261218_울발마칸체크코트(메타).jpg`. "
+                "소재명은 그대로이고, GFA 탭엔 GFA 배너·메타 탭엔 메타 배너가 붙습니다. "
+                "쓸 수 있는 꼬리표: GFA · 메타 · 카카오 · 크리테오 · 구글 · 애드부스트 · 맨즈탭 "
+                "(애드부스트용이 없으면 GFA용을 씁니다)."
             )
             st.markdown("---")
             st.caption(
@@ -27049,7 +27161,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     r["key"] = str(r.get("key") or "").replace(
                         '<span class="gc-sub">', f'<span class="gc-sub">{_chp} · ', 1)
                 # 이미지는 화면 토글과 무관하게 찾아둔다(엑셀에는 넣을 수 있어야 하므로).
-                url = _gc_pick_image(r, img_map, store_idx)
+                # 매체 탭을 넘겨 같은 소재명이라도 그 매체용 배너(…(GFA).jpg)를 먼저 쓴다.
+                url = _gc_pick_image(r, img_map, store_idx, tab=_tab_of(r))
                 body.append(_gc_row_html(r, r["_media"],
                                          img_url=(url if show_img else None), show_img=show_img,
                                          su_fail=bool(_gc_su_fail)))
@@ -27087,7 +27200,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                         "sessions": 0.0, "conv": 0.0, "rev": 0.0,
                         "cre_name": _nm, "cre_label": _nm, "cre_date": "", "creative": _nm,
                     })
-                    _url = _gc_pick_image(_row, img_map, store_idx)
+                    _url = _gc_pick_image(_row, img_map, store_idx, tab=_tab_of(None, m))
                     _m_un = dict(m, _unmatched=True)
                     if level == "소재":
                         _m_un["_onoff"] = cr_safe_onoff(_tab_of(None, m), _row, _m_un, _status_map,
