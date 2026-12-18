@@ -186,3 +186,19 @@ class YearToDate(unittest.TestCase):
         b = app.erp_ytd_base(2026, saved["df"])
         self.assertEqual(b, {"month": 11, "rev": 3_071_519_168, "spend": 407_661_168})
         self.assertTrue(saved["df"]["channel"].str.startswith("__").all())
+
+
+class YearToDateGaps(unittest.TestCase):
+    def setUp(self):
+        app._lt_memo().clear()
+
+    def test_gap_hides_ratio(self):
+        s = pd.Series({date(2026, 12, d): 10_000_000.0 for d in range(1, 18)})   # 기준값 없이 12월만
+        frame = (pd.DataFrame([{"구분": "자사몰", "매체": "메타", "비용": 400_000_000.0}]), {}, {}, {}, 1)
+        with mock.patch.object(app, "erp_rev_daily", lambda *a, **k: s), \
+                mock.patch.object(app, "_cp_media_frame", lambda *a, **k: frame), \
+                mock.patch.object(app, "load_table", lambda n: pd.DataFrame()):
+            info = app.erp_ytd_ratio(None, None, None, None, None, today=date(2026, 12, 18))
+        self.assertIsNone(info["ratio"])
+        self.assertEqual(len(info["missing"]), 334)
+        self.assertIn("빠진 날 334일", app._cp_erp_ytd_card(info))

@@ -19298,7 +19298,9 @@ def erp_ytd_ratio(ad_spend, ga_daily, mst, channel_mix, budget, today: date = No
                else date(year, 12, 31),
                "missing": [], "base": base, "post_rev": 0.0, "post_spend": 0.0}
     if out:
-        out["ratio"] = (out["spend"] / out["rev"] * 100) if out["rev"] > 0 else None
+        # ERP 일매출이 빠진 날이 있으면 분모가 모자라 비율이 터무니없이 커진다(예: 기준값 없이 12월만 있을 때
+        # 1~12월 광고비 ÷ 12월 매출 = 192%). 그럴 땐 숫자를 내지 않고 '빠진 날'만 알린다.
+        out["ratio"] = (out["spend"] / out["rev"] * 100) if (out["rev"] > 0 and not out["missing"]) else None
         out["year"] = year
     memo[key] = out
     return out
@@ -19307,8 +19309,10 @@ def erp_ytd_ratio(ad_spend, ga_daily, mst, channel_mix, budget, today: date = No
 def _cp_erp_ytd_card(info) -> str:
     tgt = BR_AD_RATIO_TARGET * 100
     if not info or info.get("ratio") is None:
+        why = (f"ERP 매출 빠진 날 {len(info['missing'])}일 · 기준값 확인" if info and info.get("missing")
+               else "기준값·ERP 매출 미입력")
         return ('<div class="cp-kpi"><div class="k">연간 누적 광고비 비율</div><div class="v">—</div>'
-                '<div class="s">기준값·ERP 매출 미입력</div></div>')
+                f'<div class="s">{why}</div></div>')
     r = info["ratio"]
     col = "color:#B0431A" if r > tgt else ""
     note = f" · 빠진 날 {len(info['missing'])}일" if info["missing"] else ""
