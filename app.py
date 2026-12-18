@@ -1718,6 +1718,10 @@ def _load_table_raw(name: str) -> pd.DataFrame:
 # 캠페인이 계속 새로 생겨서 그때마다 숫자가 섞였다. 소스 자체로 자르는 게 확실하다.
 # Secrets [ga4] exclude_sources = "meta,teamx" 로 더 넣을 수 있다.
 GA_EXCLUDED_SOURCES_DEFAULT = "meta"
+# 소스는 우리와 같고(Naver) 매체 이름으로만 갈리는 다른 팀 유입 — 소스/매체를 **통째로** 비교한다.
+# Naver / GFA_MKT = 마케팅팀 GFA(STCO_MKT_데일리). 광고비는 이미 빼는데 GA 매출은 'naver/gfa' 부분일치로
+# GFA_자사몰에 묶여 ROAS가 부풀었다(16건·1,241,405원 — 소재별 성과와 3.2% 차이, 2026-12-18).
+GA_EXCLUDED_SM_DEFAULT = ("naver/gfa_mkt",)
 
 
 def _ga_excluded_sources() -> tuple:
@@ -1732,8 +1736,11 @@ def _ga_excluded_sources() -> tuple:
 
 
 def _ga_sm_excluded(sm) -> bool:
-    """'meta / cpc'처럼 소스가 제외 대상이면 True. 'Facebook / Facebook_Feed'는 남는다."""
+    """'meta / cpc'처럼 소스가 제외 대상이거나 'Naver / GFA_MKT'처럼 소스/매체가 통째로 다른 팀 것이면 True.
+    'Facebook / Facebook_Feed'·'Naver / GFA'는 남는다."""
     s = str(sm or "").strip().lower()
+    if "".join(s.split()) in GA_EXCLUDED_SM_DEFAULT:
+        return True
     return s.split("/")[0].strip() in _ga_excluded_sources()
 
 
@@ -13757,6 +13764,14 @@ def _kakao_campaign_device(campaign):
     return m.group(1) if m else None
 
 
+def _kakao_campaign_devices(campaigns: pd.Series) -> pd.Series:
+    """캠페인 이름 열 → 기기(PC/MO) 열, 표시가 없으면 None.
+    Series.map을 그대로 쓰면 pandas 3이 문자열 열로 바꾸면서 None이 NaN이 된다. NaN은 `if cd:`에서
+    참이라 기기 표시 없는 캠페인이 PC·MO **양쪽에서 0**이 됐다(카카오 11건·617,967원이 두 탭 모두에서
+    빠짐, 2026-12-18). object 열로 만들어 None을 지킨다."""
+    return pd.Series([_kakao_campaign_device(c) for c in campaigns], index=campaigns.index, dtype=object)
+
+
 def _gc_kakao_device_scale(ad_creative: pd.DataFrame, d: pd.DataFrame, start: date, end: date, dev: str):
     """소재별 성과 카카오모먼트를 한 기기(PC/MO)만 남게 줄인다.
     ① 캠페인 이름에 _PC/_MO가 있으면 그 캠페인은 통째로 그 기기다(다른 기기 탭에선 0).
@@ -13786,7 +13801,7 @@ def _gc_kakao_device_scale(ad_creative: pd.DataFrame, d: pd.DataFrame, start: da
                     else pd.Series("", index=a.index[_m])).fillna("")
             _ags = (a.loc[_m, "adset"] if "adset" in a.columns
                     else pd.Series("", index=a.index[_m])).fillna("")
-            _cdv = _cps.map(_kakao_campaign_device)
+            _cdv = _kakao_campaign_devices(_cps)
             cdev = {}
             # 기기 표시 없는 캠페인이 **이 기간에** 있을 때만 느린 기기 보고서를 받는다
             _ad_d = pd.to_datetime(a.loc[_m, "report_date"], errors="coerce").dt.date
@@ -13821,7 +13836,7 @@ def _gc_kakao_device_scale(ad_creative: pd.DataFrame, d: pd.DataFrame, start: da
         if _m.any():
             _gcp = (g.loc[_m, "campaign"] if "campaign" in g.columns
                     else pd.Series("", index=g.index[_m])).fillna("")
-            _gdv = _gcp.map(_kakao_campaign_device)
+            _gdv = _kakao_campaign_devices(_gcp)
             gdev = {}
             _g_d = pd.to_datetime(g.loc[_m, "report_date"], errors="coerce").dt.date
             if bool((_gdv.isna() & (_g_d >= start) & (_g_d <= end)).any()):
@@ -15266,6 +15281,8 @@ def _cp_media_matcher(master: pd.DataFrame):
     partial.sort(key=lambda x: -x[0])
 
     def match(sm):
+        if _ga_sm_excluded(sm):      # 다른 팀 유입(Naver / GFA_MKT 등)은 어느 매체도 아니다
+            return None
         k = norm(sm)
         if k in exact:
             return exact[k]
@@ -16777,6 +16794,9 @@ def _with_ga4_today(df: pd.DataFrame, kind: str, channel_map: dict, end: date) -
     # 오늘 미리보기에서 회원가입만 못 받았으면 오늘을 '수집 실패'로(리뷰 #10)
     _ga_signup_live_mark(kind, today, bool((getattr(td, "attrs", None) or {}).get("signup_error")))
     td = td.copy()
+    # 저장된 표는 읽을 때 다른 팀 소스를 빼므로(load_table) 오늘 몫도 똑같이 뺀다
+    if "source_medium" in td.columns:
+        td = td[~td["source_medium"].map(_ga_sm_excluded).astype(bool)]
     base = df.copy() if df is not None else pd.DataFrame()
     if not base.empty and "report_date" in base.columns:
         _bd = pd.to_datetime(base["report_date"], errors="coerce").dt.date
@@ -21174,29 +21194,36 @@ _GC_ITEM_WORDS = [
 ]
 
 
-def _busy_pill():
-    """버튼을 누르면 화면 위쪽 가운데에 '바꾸는 중…'을 띄웠다가, 다시 그리기가 끝나면 지운다.
-    스크롤을 내린 채 위 버튼을 누르면 표가 몇 초 뒤에야 바뀌어 '안 눌린다'고 느꼈다(2026-11-19)."""
-    st.components.v1.html("""<script>
-(function(){var d=window.parent.document; if(d.__busyPill) return; d.__busyPill=1;
+# 감시 타이머는 **대시보드 본문 창**에서 돌려야 한다. 예전엔 이 조각(iframe) 안에서 돌아서, 페이지를 옮겨
+# 조각이 지워지면 타이머도 멈추고 표시만 남아 로딩이 끝나도 '바꾸는 중'이 계속 떠 있었다(2026-12-18).
+# 그래서 스크립트를 본문 문서에 심는다. 한 번만 심고, 본문이 새로 열리면 다시 심는다.
+_BUSY_PILL_JS = r"""(function(){var d=document; if(d.__busyPill2) return; d.__busyPill2=1;
  var p=d.createElement('div'); p.textContent='⏳ 화면 바꾸는 중…';
  p.style.cssText='position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:99999;'
   +'background:#14181F;color:#FFF;padding:9px 18px;border-radius:999px;font:700 14px Pretendard,sans-serif;'
   +'box-shadow:0 6px 20px rgba(0,0,0,.25);display:none;pointer-events:none';
- d.body.appendChild(p); var t0=0;
+ d.body.appendChild(p); var t0=0, r0=0;
+ function show(){ if(!t0) t0=Date.now(); p.style.display='block'; }
+ function hide(){ p.style.display='none'; t0=0; }
  function running(){return !!d.querySelector('[data-testid="stStatusWidget"]');}
  d.addEventListener('click',function(e){
-  if(e.target.closest('[data-testid="stButtonGroup"],[data-testid="stRadio"],[data-testid="stButton"],[data-testid="stSelectbox"]')){
-   t0=Date.now(); p.style.display='block';}},true);
+  if(e.target.closest&&e.target.closest('[data-testid="stButtonGroup"],[data-testid="stRadio"],[data-testid="stButton"],[data-testid="stSelectbox"]')){
+   t0=0; show();}},true);
  // 조회 기간·날짜처럼 드롭다운/달력으로 바꾸는 값은 클릭 대상이 위 목록에 안 걸려 표시가 안 떴다.
  // 그래서 다시 그리기가 0.4초 넘게 이어지면 어떤 원인이든 띄운다(2026-11-23).
- var r0=0;
- setInterval(function(){ var on=running();
-  if(on){ if(!r0) r0=Date.now(); if(Date.now()-r0>400){ p.style.display='block'; t0=t0||Date.now(); } }
-  else r0=0;
-  if(p.style.display==='block' && Date.now()-t0>800 && !on) { p.style.display='none'; t0=0; }
-  if(p.style.display==='block' && t0 && Date.now()-t0>60000) { p.style.display='none'; t0=0; } },200);
-})();</script>""", height=0)
+ setInterval(function(){ var on=running(), now=Date.now();
+  if(on){ if(!r0) r0=now; if(now-r0>400 && now-r0<60000) show(); } else r0=0;
+  if(p.style.display==='block' && ((now-t0>800 && !on) || now-t0>60000)) hide(); },200);
+})();"""
+_BUSY_PILL_BOOT = ("(function(){var d=window.parent.document; if(d.__busyPill2) return;"
+                   "var s=d.createElement('script'); s.textContent=" + json.dumps(_BUSY_PILL_JS) + ";"
+                   "d.head.appendChild(s);})();")
+
+
+def _busy_pill():
+    """버튼을 누르면 화면 위쪽 가운데에 '바꾸는 중…'을 띄웠다가, 다시 그리기가 끝나면 지운다.
+    스크롤을 내린 채 위 버튼을 누르면 표가 몇 초 뒤에야 바뀌어 '안 눌린다'고 느꼈다(2026-11-19)."""
+    st.components.v1.html("<script>" + _BUSY_PILL_BOOT + "</script>", height=0)
 
 
 def _gc_paint_off():
@@ -24835,10 +24862,21 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             _sm_cre[_sm] = {"conv": float(_sub["conversions"].sum()),
                             "rev": float(_sub["revenue"].sum())}
 
-    def _gap_panel(label: str, tot_rev: float, tot_conv: float):
-        """코멘트 바로 아래 — 채널 성과와 얼마나, 왜 다른지."""
+    def _gap_panel(label: str, tot_rev: float, tot_conv: float, media: str = None):
+        """코멘트 바로 아래 — 채널 성과와 얼마나, 왜 다른지.
+        media를 주면(GFA 자사몰 PC+MO 합친 탭) 채널 성과 화면이 쓰는 그 매체 값과 바로 비교한다 —
+        합친 탭엔 이 안내가 아예 없어서 3.2% 차이를 화면에서 알 수 없었다(2026-12-18)."""
         _cr = float(_chan_rev.get(label, 0) or 0)
         _cc = float(_chan_conv.get(label, 0) or 0)
+        _tabs = {label}
+        if media:
+            try:
+                _cv = cp_ga_map_adjusted(_cd, media_master_frame(load_table("media_master")),
+                                         start, end)[0].get(media) or {}
+            except Exception:
+                return
+            _cr, _cc = float(_cv.get("rev") or 0), float(_cv.get("conv") or 0)
+            _tabs = {"네이버 GFA", GFA_PC_OWN, GFA_MO_OWN}
         if _cr <= 0:
             return
         # 이유를 아는 차이는 먼저 뺀다 — 이게 안 빠져 있어서 '오류'처럼 보였다.
@@ -24887,7 +24925,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 _ml = lookup.get(str(_sm).strip().lower()) if lookup else None
                 _tb = _gc_channel(_mb) if _mb else None
                 _tl = _gc_channel(_ml) if _ml else None
-                if _tb != label and _tl != label:
+                if _tb not in _tabs and _tl not in _tabs:
                     continue
                 _a = _sm_chan.get(_sm, {"conv": 0.0, "rev": 0.0})
                 _b = _sm_cre.get(_sm, {"conv": 0.0, "rev": 0.0})
@@ -27015,6 +27053,10 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     and item == GC_ITEM_ALL and detail_target == GC_DETAIL_ALL
                     and manager_campaign == GC_DETAIL_ALL):
                 _gap_panel(label, tot_rev, tot_conv)
+            elif (_combo and _gfa_own and seg == GC_SEG_ALL
+                    and item == GC_ITEM_ALL and detail_target == GC_DETAIL_ALL
+                    and manager_campaign == GC_DETAIL_ALL):
+                _gap_panel(_lbl_name.replace(" TOTAL", ""), tot_rev, tot_conv, media=GFA_OWN_MEDIA)
             if _inline_onoff:
                 _gc_status_table(card, recs, label, min(14000, 288 + row_h * len(body)), ti)
             else:
