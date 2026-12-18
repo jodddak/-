@@ -17884,9 +17884,16 @@ def render_channel_performance_page(ad_spend, ga_daily, channel_mix, master=None
           f'<div class="s">목표 {OPS_KPI_ROAS_LOW:.0f}~{OPS_KPI_ROAS_HIGH:.0f}%</div></div>'
           f'<div class="cp-kpi"><div class="k">GA 구매매출</div><div class="v">{_cp_won(tot_rev)}</div>'
           f'<div class="s">구매 {_cp_int(tot_conv)}건</div></div>'
-          '</div></div>')
+          # 자사몰 광고비 비율(브검 제외 ÷ ERP 매출, 목표 14%) — TOTAL·자사몰 탭에만(2026-12-18 요청)
+          + (_cp_erp_card(_erp_info) if scope_f in ("전체", "자사몰") else "")
+          + '</div></div>')
       return _head, _cards, tot_cost, tot_rev, tot_conv, _mixed_out
 
+    try:
+        _erp_info = _cp_erp_ratio(df, ad_spend, ga_daily, mst, channel_mix, budget, start, end)
+    except Exception:
+        logger.exception("자사몰 광고비 비율(ERP) 계산 실패")
+        _erp_info = None
     _kpi_heads, _kpi_cards = [], []
     for _sc in ["전체", "자사몰", "외부몰", ZERO_SCOPE]:
         if _sc != "전체" and not (df["구분"] == _sc).any():
@@ -19010,6 +19017,224 @@ def _br_topup_section(ad_spend: pd.DataFrame, ref: date, end: date, days_left: i
 BR_REV_KEY, BR_REV_DAY_KEY = "__자사몰매출MTD__", "__자사몰매출기준일__"
 
 
+# ── ERP 일매출 (2026-12-18 요청) ─────────────────────────────────────────────
+# 자사몰 광고비 비율(목표 14%)의 분모는 GA·매체 매출이 아니라 **회사 ERP 매출**이다.
+# 기준 화면: STO 영업 ERP [매출분석 > 매장별매출분석 > 일일매출보고] · 매장 '온라인통합몰' · 실판가.
+# (이 화면은 주말 주문이 다음 월요일 매출로 잡혀 토·일 칸이 비어 있다 — 비어 있는 날은 0으로 저장해서
+#  '받은 날'로 센다.)
+# 저장 위치는 새 표를 만들지 않고 channel_budget에 하루 한 줄로 둔다:
+#   scope='자사몰', channel='__ERP매출__07'(일), year, month, budget_cost=매출(원)
+# '__'로 시작하는 줄은 예산 집계에서 이미 빠지므로(_budget 관련 필터) 예산 숫자에 섞이지 않는다.
+# 입력 경로는 셋 — ① 평일 12시 예약 작업(Claude가 ERP 엑셀을 읽어 붙여넣기) ② 형이 ERP 엑셀 업로드
+# ③ 형이 숫자를 말해주면 Claude가 붙여넣기. 셋 다 예산 관리 '✏️ 자사몰 매출 입력'의 같은 칸을 쓴다.
+ERP_REV_PREFIX = "__ERP매출__"
+ERP_REV_SCREEN = "ERP 일일매출보고 · 온라인통합몰 · 실판가"
+ERP_BRAND_SEARCH = "네이버 브랜드검색광고"   # 정액 선지불이라 광고비 비율에서 뺀다(엑셀도 뺀다)
+_ERP_DATE_RE = re.compile(r"^\s*(?:(\d{4})\s*[-./년]\s*)?(\d{1,2})\s*[-./월]\s*(\d{1,2})\s*일?")
+_ERP_NUM_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+
+
+def erp_rev_daily(budget: pd.DataFrame = None) -> pd.Series:
+    """저장된 ERP 일매출 — index=날짜(date), 값=매출(원). 없으면 빈 Series."""
+    b = budget if (budget is not None and not budget.empty) else load_table("channel_budget")
+    if b is None or b.empty or not {"channel", "year", "month", "budget_cost"} <= set(b.columns):
+        return pd.Series(dtype=float)
+    ch = b["channel"].astype(str)
+    b = b[ch.str.startswith(ERP_REV_PREFIX)]
+    if "scope" in b.columns:
+        b = b[b["scope"].astype(str) == "자사몰"]
+    out = {}
+    for _, r in b.iterrows():
+        try:
+            d = date(int(float(r["year"])), int(float(r["month"])),
+                     int(str(r["channel"])[len(ERP_REV_PREFIX):]))
+        except Exception:
+            continue
+        v = pd.to_numeric(r.get("budget_cost"), errors="coerce")
+        out[d] = float(v) if pd.notna(v) else 0.0
+    return pd.Series(out, dtype=float).sort_index()
+
+
+def _erp_num(s) -> float:
+    """'24,488,536' · '24488536원' · '' → 숫자. 빈칸·'-'는 0(주말처럼 ERP가 비워둔 날)."""
+    if s is None:
+        return 0.0
+    if isinstance(s, (int, float, np.integer, np.floating)):
+        return 0.0 if pd.isna(s) else float(s)
+    m = _ERP_NUM_RE.search(str(s))
+    return float(m.group(0).replace(",", "")) if m else 0.0
+
+
+def _erp_date(s, default_year: int):
+    if isinstance(s, (datetime, pd.Timestamp)):
+        return s.date() if not pd.isna(s) else None
+    if isinstance(s, date):
+        return s
+    m = _ERP_DATE_RE.match(str(s or ""))
+    if not m:
+        return None
+    y = int(m.group(1)) if m.group(1) else int(default_year)
+    try:
+        return date(y, int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def parse_erp_rev_text(text: str, default_year: int) -> pd.DataFrame:
+    """붙여넣은 글에서 (날짜, 일매출)을 뽑는다.
+    · ERP 표를 그대로 복사한 줄(탭 구분): 날짜 칸 **바로 다음 칸**이 일매출 — 주말은 그 칸이 비어
+      있고 뒤에 전년동일매출이 있으므로 '첫 숫자'를 집으면 안 된다.
+    · 손으로 쓴 줄('12/1 24,488,536', '2026-12-01 24488536'): 날짜 뒤 첫 숫자. 숫자가 없으면 0.
+    같은 날짜가 두 번 나오면 뒤의 값을 쓴다. '합계' 줄은 날짜가 없어 저절로 빠진다."""
+    out = {}
+    for line in str(text or "").splitlines():
+        if not line.strip():
+            continue
+        if "\t" in line:
+            f = line.split("\t")
+            for i, cell in enumerate(f):
+                d = _erp_date(cell, default_year)
+                if d:
+                    out[d] = _erp_num(f[i + 1]) if i + 1 < len(f) else 0.0
+                    break
+            continue
+        m = _ERP_DATE_RE.match(line)
+        if not m:
+            continue
+        d = _erp_date(line, default_year)
+        if not d:
+            continue
+        rest = re.sub(r"^\s*\([^)]*\)", "", line[m.end():])   # '(화)' 같은 요일 표기 제거
+        out[d] = _erp_num(rest)
+    if not out:
+        return pd.DataFrame(columns=["report_date", "revenue"])
+    return pd.DataFrame(sorted(out.items()), columns=["report_date", "revenue"])
+
+
+def parse_erp_rev_excel(file) -> pd.DataFrame:
+    """ERP 일일매출보고 [엑셀] 파일 — 줄마다 처음 나오는 날짜 칸의 **바로 다음 칸**이 일매출."""
+    try:
+        sheets = pd.read_excel(file, sheet_name=None, header=None)
+    except Exception:
+        return pd.DataFrame(columns=["report_date", "revenue"])
+    out = {}
+    for _, sh in sheets.items():
+        for row in sh.itertuples(index=False):
+            cells = list(row)
+            for i, cell in enumerate(cells):
+                if cell is None or (isinstance(cell, float) and pd.isna(cell)):
+                    continue
+                d = _erp_date(cell, kst_today().year)
+                if d and date(2020, 1, 1) <= d <= date(2100, 1, 1):
+                    out[d] = _erp_num(cells[i + 1]) if i + 1 < len(cells) else 0.0
+                    break
+    if not out:
+        return pd.DataFrame(columns=["report_date", "revenue"])
+    return pd.DataFrame(sorted(out.items()), columns=["report_date", "revenue"])
+
+
+def save_erp_rev(df: pd.DataFrame, source: str) -> int:
+    """(report_date, revenue) → channel_budget 하루 한 줄. 같은 날을 다시 넣으면 덮어쓴다."""
+    if df is None or df.empty:
+        return 0
+    rows = pd.DataFrame([{
+        "scope": "자사몰", "channel": f"{ERP_REV_PREFIX}{d.day:02d}", "year": d.year, "month": d.month,
+        "budget_cost": float(v)} for d, v in zip(df["report_date"], df["revenue"])])
+    return save_table("channel_budget", rows, "scope,channel,year,month", source)
+
+
+def _erp_rev_input(ref: date):
+    """예산 관리 '✏️ 자사몰 매출 입력' 안 — ERP 일매출 붙여넣기·엑셀 업로드."""
+    st.markdown(f"**ERP 일매출** — {ERP_REV_SCREEN}")
+    st.caption("ERP 표를 그대로 복사해 붙여넣거나, 한 줄에 '날짜 매출'로 적어도 됩니다 "
+               "(예: 2026-12-01 24488536 · 12/2 2,238,251). 주말처럼 ERP에 빈 날은 0으로 들어갑니다. "
+               "같은 날을 다시 넣으면 새 값으로 바뀝니다.")
+    txt = st.text_area("ERP 일매출 붙여넣기", key=f"erp_rev_txt_{ref:%Y%m}", height=150,
+                       placeholder="2026-12-01 24488536\n2026-12-02 2238251\n…")
+    up = st.file_uploader("또는 ERP 일일매출보고 엑셀", type=["xlsx", "xls"], key=f"erp_rev_file_{ref:%Y%m}")
+    parsed = parse_erp_rev_text(txt, ref.year)
+    src = "ERP 붙여넣기"
+    if up is not None:
+        _x = parse_erp_rev_excel(up)
+        if _x.empty:
+            st.warning("엑셀에서 날짜·일매출 줄을 찾지 못했습니다 — 일일매출보고 화면의 [엑셀]로 받은 파일인지 확인해주세요.")
+        else:
+            parsed = pd.concat([_x, parsed]).drop_duplicates("report_date", keep="last") \
+                .sort_values("report_date").reset_index(drop=True)
+            src = f"ERP 엑셀:{up.name}"
+    if not parsed.empty:
+        _pv = parsed.copy()
+        _pv["report_date"] = _pv["report_date"].map(lambda d: f"{d:%Y-%m-%d} ({'월화수목금토일'[d.weekday()]})")
+        _pv["revenue"] = _pv["revenue"].map(lambda v: f"{v:,.0f}")
+        _pv.columns = ["날짜", "ERP 일매출"]
+        st.caption(f"읽은 줄 {len(parsed)}개 · 합계 **{parsed['revenue'].sum():,.0f}원** — ERP 합계와 같은지 보고 저장하세요.")
+        st.dataframe(_pv, hide_index=True, use_container_width=True, height=min(38 + 35 * len(_pv), 300))
+    if st.button("💾 ERP 일매출 저장", key=f"erp_rev_save_{ref:%Y%m}", disabled=parsed.empty):
+        n = save_erp_rev(parsed, src)
+        if n:
+            st.success(f"ERP 일매출 {n}일 저장했습니다 (합계 {parsed['revenue'].sum():,.0f}원).")
+            st.cache_data.clear()
+            st.rerun()
+        else:
+            st.error("저장하지 못했습니다 — " + (_SAVE_ERRORS.get("channel_budget") or "Supabase 저장 오류"))
+    s = erp_rev_daily()
+    _me = (ref.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+    s = s[(s.index >= ref) & (s.index <= _me)] if not s.empty else s
+    if not s.empty:
+        _miss = [ref + timedelta(days=i) for i in range((max(s.index) - ref).days + 1)
+                 if ref + timedelta(days=i) not in s.index]
+        st.caption(f"저장된 {ref.month}월 ERP 매출: {min(s.index):%m/%d}~{max(s.index):%m/%d} "
+                   f"{len(s)}일 · 합계 **{s.sum():,.0f}원**"
+                   + (f" · ⚠️ 빠진 날 {', '.join(f'{d.month}/{d.day}' for d in _miss)}" if _miss else ""))
+
+
+def _cp_erp_ratio(df, ad_spend, ga_daily, mst, channel_mix, budget, start: date, end: date):
+    """채널 성과 카드 '자사몰 광고비 비율' = 자사몰 광고비(브검 제외) ÷ ERP 매출.
+    광고비는 위 표와 같은 계산(_cp_media_frame). ERP 매출이 기간 끝까지 없으면(12시 전 등)
+    **ERP가 있는 마지막 날까지**로 광고비도 같이 잘라 비교한다."""
+    s = erp_rev_daily()
+    if s.empty:
+        return None
+    s = s[(s.index >= start) & (s.index <= end)]
+    if s.empty:
+        return None
+    last = max(s.index)
+    src = df
+    if last < end:
+        try:
+            src = _cp_media_frame(ad_spend, ga_daily, mst, channel_mix, budget, start, last)[0]
+        except Exception:
+            return None
+    if src is None or src.empty:
+        return None
+    own = src[(src["구분"] == "자사몰") & (src["매체"] != ERP_BRAND_SEARCH)]
+    spend = float(own["비용"].sum())
+    rev = float(s.sum())
+    miss = [start + timedelta(days=i) for i in range((last - start).days + 1)
+            if start + timedelta(days=i) not in s.index]
+    return {"spend": spend, "rev": rev, "ratio": (spend / rev * 100) if rev > 0 else None,
+            "last": last, "partial": last < end, "missing": miss}
+
+
+def _cp_erp_card(info) -> str:
+    tgt = BR_AD_RATIO_TARGET * 100
+    if not info:
+        return ('<div class="cp-kpi"><div class="k">자사몰 광고비 비율</div><div class="v">—</div>'
+                '<div class="s">ERP 매출 미입력 · 예산 관리에서 입력</div></div>')
+    r = info["ratio"]
+    col = "color:#B0431A" if (r is not None and r > tgt) else ""
+    note = f" · {info['last'].month}/{info['last'].day}까지" if info["partial"] else ""
+    if info["missing"]:
+        note += f" · 빠진 날 {len(info['missing'])}일"
+    tip = (f"자사몰 광고비(브랜드검색 제외) {info['spend']:,.0f}원 ÷ ERP 매출 {info['rev']:,.0f}원"
+           f" ({ERP_REV_SCREEN})")
+    return (f'<div class="cp-kpi" title="{tip}"><div class="k">자사몰 광고비 비율</div>'
+            f'<div class="v" style="{col}">{f"{r:.1f}%" if r is not None else "—"}</div>'
+            f'<div class="s">ERP 매출 {_cp_won(info["rev"])} · 목표 {tgt:.0f}%{note}</div></div>')
+
+
+
+
 def _br_own_ratio_block(ad_spend: pd.DataFrame, ref: date, cur: pd.DataFrame, budget: pd.DataFrame):
     """표 밑 '자사몰 매출 · 자사몰 광고비 · 광고비 비율'(엑셀 F15~F17, 2026-11-24 요청).
     매출은 관리자 매출이라 사람이 넣는다(channel_budget의 __자사몰매출MTD__/__자사몰매출기준일__ 줄).
@@ -19027,6 +19252,15 @@ def _br_own_ratio_block(ad_spend: pd.DataFrame, ref: date, cur: pd.DataFrame, bu
             day = date(d // 10000, d // 100 % 100, d % 100)
         except Exception:
             day = None
+    # ERP 일매출이 들어와 있으면 그걸 쓴다(이 달 1일~ERP 마지막 날). 없을 때만 손으로 넣은 월 누적.
+    rev_note = "관리자 매출 · 직접 입력"
+    _erp = erp_rev_daily(budget)
+    _me = (ref.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+    _erp = _erp[(_erp.index >= ref) & (_erp.index <= _me)] if not _erp.empty else _erp
+    if not _erp.empty:
+        day = max(_erp.index)
+        rev = float(_erp.sum())
+        rev_note = "ERP 일일매출보고 · 온라인통합몰"
     own = cur[cur["scope"] == "자사몰"]
     chans = [str(c).strip() for c in own["spend_channel"] if str(c).strip()
              and str(c).strip() != "네이버 브랜드검색광고"]
@@ -19041,7 +19275,7 @@ def _br_own_ratio_block(ad_spend: pd.DataFrame, ref: date, cur: pd.DataFrame, bu
     st.markdown(
         '<div class="cp-wrap"><div class="cp-kpis" style="margin-top:10px">'
         f'<div class="cp-kpi"><div class="k">{per} 자사몰 매출</div>'
-        f'<div class="v">{_cp_won(rev) if rev else "—"}</div><div class="s">관리자 매출 · 직접 입력</div></div>'
+        f'<div class="v">{_cp_won(rev) if rev else "—"}</div><div class="s">{rev_note}</div></div>'
         f'<div class="cp-kpi"><div class="k">{per} 자사몰 광고비</div>'
         f'<div class="v">{_cp_won(spend) if day else "—"}</div>'
         f'<div class="s">자사몰 매체 소진 · 브랜드검색(정액) 제외</div></div>'
@@ -19051,6 +19285,9 @@ def _br_own_ratio_block(ad_spend: pd.DataFrame, ref: date, cur: pd.DataFrame, bu
         f'<div class="s">광고비 ÷ 매출 · 목표 {tgt:.0f}%</div></div>'
         '</div></div>', unsafe_allow_html=True)
     with st.expander("✏️ 자사몰 매출 입력"):
+        _erp_rev_input(ref)
+        st.markdown("---")
+        st.caption("아래는 ERP 일매출이 **하나도 없는 달**에만 쓰는 월 누적 값입니다(예전 방식).")
         c1, c2, c3 = st.columns([1.2, 1, 0.6])
         with c1:
             v = st.number_input("자사몰 매출(원)", min_value=0, step=100000, value=int(rev or 0),
