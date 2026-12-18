@@ -19370,7 +19370,8 @@ def _erp_month_title(start: date, last: date) -> str:
 
 
 def _erp_card_sub(start: date, last: date, rev: float) -> str:
-    return (f"{start.month}/{start.day}~{last.month}/{last.day} 매출 {_cp_won(rev)} · "
+    # '목표 14%'가 줄 끝에서 '목표 / 14%'로 쪼개지지 않게 두 줄로 고정한다(두 카드 똑같이)
+    return (f"{start.month}/{start.day}~{last.month}/{last.day} 매출 {_cp_won(rev)}<br>"
             f"목표 {BR_AD_RATIO_TARGET * 100:.0f}%")
 
 
