@@ -13938,12 +13938,24 @@ def sync_ad_creative(existing: pd.DataFrame, only=None, unlimited: bool = False,
                                 AD_SPEND_LOOKBACK_DAYS, AD_SPEND_RESYNC_TAIL_DAYS, start)
 
     saved, errors, total = {}, {}, 0
+    jobs = []
     for label, fn in AD_CREATIVE_FETCHERS:
         if only and label not in only:
             continue
+        if label == "메타" and meta_channels is None and start is None and fn is fetch_meta_creative:
+            # 메타는 계정(자사몰·외부몰·제로라운지)마다 마지막 날짜가 다르다. '가장 늦은 계정' 기준으로
+            # 한 번에 받으면, 쉬는 계정 하나 때문에 자사몰까지 10/1부터 80일을 한꺼번에 요청하다
+            # 'Invalid parameter'로 통째로 실패했다(2026-12-21). 계정별로 자기 날짜부터 받는다.
+            for _ch in FETCHER_CHANNELS.get("메타", ["메타"]):
+                _l = last_by_ch.get(_v4_canon_channel(_ch))
+                _s = (end - timedelta(days=AD_SPEND_LOOKBACK_DAYS - 1) if _l is None
+                      else min(_l - timedelta(days=AD_SPEND_RESYNC_TAIL_DAYS - 1), end))
+                jobs.append((label, (lambda s, e, c=_ch: fetch_meta_creative(s, e, channels=[c])), _s))
+            continue
         if label == "메타" and meta_channels is not None:
             fn = lambda s, e: fetch_meta_creative(s, e, channels=meta_channels)
-        s0 = _start_for(label)
+        jobs.append((label, fn, _start_for(label)))
+    for label, fn, s0 in jobs:
         if s0 > end:
             continue
         if progress:
@@ -13969,7 +13981,7 @@ def sync_ad_creative(existing: pd.DataFrame, only=None, unlimited: bool = False,
             if progress:
                 progress(f"⚠️ {label} 저장 실패 — {str(e)[:160]}")
             continue
-        saved[label] = n
+        saved[label] = saved.get(label, 0) + n
         total += n
         _w = _SAVE_WARNINGS.get("ad_creative_daily")
         if _w:                       # 저장은 됐지만 옛 행 정리를 못 함 — 성공(✅)으로 보이지 않게
@@ -14231,12 +14243,35 @@ def _run_bounded(fn, seconds: float):
         ex.shutdown(wait=False)
 
 
+# 어제 하루만 보던 걸 최근 8일로 넓혔다(2026-12-21). 금·토에 아무도 화면을 안 열면 그 이틀 소재 실적이
+# 영영 안 들어왔다 — 월요일엔 '어제(일)'만 비어 있는지 보고 일요일 하루만 받았기 때문. 그래서 12/18·19
+# 메타 소재 광고비가 통째로 빠져 소재별 성과의 메타 광고비가 채널 성과의 절반으로 나왔다.
+CREATIVE_RESYNC_CHECK_DAYS = 8
+
+
+def _creative_short_days(ad_creative: pd.DataFrame, ad_spend: pd.DataFrame, label: str,
+                         days: list) -> list:
+    """label 매체에서 소재 광고비가 광고비 표보다 2% 넘게 모자란 날(광고비 1만 원 이상인 날만)."""
+    chs = FETCHER_CHANNELS.get(label, [label])
+
+    def _by_day(df):
+        d = df.copy()
+        d["_d"] = pd.to_datetime(d["report_date"], errors="coerce").dt.date
+        d = d[d["_d"].isin(days)]
+        m = d["channel"].astype(str).map(lambda c: any(x in c for x in chs))
+        return pd.to_numeric(d.loc[m, "cost_incl_vat"], errors="coerce").fillna(0) \
+            .groupby(d.loc[m, "_d"]).sum()
+    sp, cr = _by_day(ad_spend), _by_day(ad_creative)
+    return sorted(d for d, v in sp.items() if v >= 10000 and float(cr.get(d, 0)) < v * 0.98)
+
+
 def _auto_resync_creative_media(ad_creative: pd.DataFrame, ad_spend: pd.DataFrame) -> str:
-    """어제 소재 실적(ad_creative_daily)이 광고비 표(ad_spend_daily)보다 모자라면 그 매체만 다시 받는다.
+    """최근 8일 중 소재 실적(ad_creative_daily)이 광고비 표(ad_spend_daily)보다 모자란 날이 있는 매체만
+    그 날부터 어제까지 다시 받는다(세션당 한 번, 뒤에서).
 
     매체 리포트는 아침에 받으면 어제분이 덜 차 있을 때가 있다. 11/17 크리테오를 10:05에 받았더니
     광고비 24.4만원 중 21.7만원만 들어와, 소재별 성과(스태틱 203만원)가 채널 성과(205만원)보다
-    적게 나왔다(2026-11-18). 세션당 한 번, 어제 하루만, 2% 넘게 모자란 매체만 다시 받는다."""
+    적게 나왔다(2026-11-18). 주말을 건너뛴 날도 같은 방식으로 채운다(2026-12-21)."""
     if st.session_state.get("ad_cre_media_resynced"):
         return ""
     st.session_state["ad_cre_media_resynced"] = True
@@ -14244,22 +14279,17 @@ def _auto_resync_creative_media(ad_creative: pd.DataFrame, ad_spend: pd.DataFram
         if ad_creative is None or ad_creative.empty or ad_spend is None or ad_spend.empty:
             return ""
         yday = kst_today() - timedelta(days=1)
-
-        def _sum(df, label):
-            d = df[pd.to_datetime(df["report_date"], errors="coerce").dt.date == yday]
-            chs = FETCHER_CHANNELS.get(label, [label])
-            m = d["channel"].astype(str).map(lambda c: any(x in c for x in chs))
-            return float(pd.to_numeric(d.loc[m, "cost_incl_vat"], errors="coerce").fillna(0).sum())
-
-        redo = []
+        days = [yday - timedelta(days=i) for i in range(CREATIVE_RESYNC_CHECK_DAYS)]
+        redo = {}
         for label, _fn in AD_CREATIVE_FETCHERS:
-            sp, cr = _sum(ad_spend, label), _sum(ad_creative, label)
-            if sp >= 10000 and cr < sp * 0.98:
-                redo.append(label)
+            short = _creative_short_days(ad_creative, ad_spend, label, days)
+            if short:
+                redo[label] = short[0]
         if not redo:
             return ""
+        s0 = min(redo.values())
         _bg_start("ad_creative_yday",
-                  lambda: sync_ad_creative(ad_creative, only=redo, start=yday, end=yday),
+                  lambda: sync_ad_creative(ad_creative, only=list(redo), start=s0, end=yday),
                   ["ad_creative_daily"])
         return ""
     except Exception as _e:
