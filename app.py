@@ -21693,6 +21693,26 @@ def _gc_filter_left(left, seg, item, row_of):
     return out
 
 
+def gc_item_on_by_rows(tab, item, rows, left, row_on, left_on, row_of) -> bool:
+    """품목 버튼이 켜져 있는가 — 이 탭에서 그 품목에 걸리는 줄(GA 줄 + GA에 못 붙은 매체 줄) 중
+    하나라도 켜져 있으면 True. row_on(탭, 줄)·left_on(탭, 키, 실적)은 표의 ON/OFF와 같은 값
+    (True/False/None)을 돌려준다. 상태를 모르는 줄(None)은 켜진 것으로 본다 — 켜진 걸 꺼졌다고
+    보이면 더 위험하다. 디바이스 TOTAL에서는 줄의 channel(PC·MO 탭)이 tab인 것만 본다."""
+    rs = _gc_filter_rows(rows, GC_SEG_ALL, item) if rows is not None and not rows.empty else None
+    if rs is not None and not rs.empty:
+        for _, r in rs.iterrows():
+            if str(r.get("channel") or tab) != tab:
+                continue
+            if row_on(tab, r) is not False:
+                return True
+    for k, v in _gc_filter_left(left or [], GC_SEG_ALL, item, row_of):
+        if (k[0] if k else tab) != tab:
+            continue
+        if left_on(tab, k, v) is not False:
+            return True
+    return False
+
+
 # 품목 — 신규/리타겟팅과 별개로 '무엇을 파는 소재인가'로도 나눠 본다(PPT 4번, 2026-10).
 # 소재명이 가장 정확하다(같은 PMax 캠페인 안에 수트·셔츠 소재가 섞여 있다). 소재명에 품목
 # 말이 없을 때만(다이나믹_리텐션, 출근룩 등) 캠페인 이름(STCO_셔츠_전환)으로 물러난다.
@@ -24433,6 +24453,12 @@ def _gc_status_table_body(card, recs, label, height, ti):
         return
     frame = pd.DataFrame(rows_out).drop_duplicates(["channel", "creative", "target"], keep="last")
     if save_table("creative_status_manual", frame, "channel,creative,target", "소재 옆 ON/OFF 선택"):
+        # 이 표 하나만 캐시에서 비운다 — 안 비우면 새로 연 화면·다른 사람 화면이 최대 1시간 동안
+        # 예전 ON/OFF를 읽었다(2026-12-21 윈터페스티벌 OFF가 새로고침 뒤 다시 ON으로 보임).
+        try:
+            _load_table_raw.clear("creative_status_manual")
+        except Exception:
+            pass
         _ov = dict(st.session_state.get("gc_manual_overlay") or {})
         for k in keys_out:
             _ov[k] = (status, _now)
@@ -26312,28 +26338,36 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                    for a in _ads_for):
                 _on_items.add(GC_ITEM_DAILY)
             _item_off = set()
+            _gfa_item_memo = {}
+
+            def _gfa_row_on(_tab, _r):
+                _m = _r.get("_media") if isinstance(_r.get("_media"), dict) else {}
+                return cr_safe_onoff(_tab, _r, _m, _status_map, _last_map, _ch_max, _manual_status)[1]
+
+            def _gfa_left_on(_tab, _k, _v):
+                _nm = str(_v.get("name") or (_k[1] if _k else "") or "")
+                _lr = pd.Series({"target": str(_v.get("_adset") or "").strip(),
+                                 "cre_name": _nm, "cre_label": _nm, "creative": _nm})
+                return cr_safe_onoff(_tab, _lr, _v, _status_map, _last_map, _ch_max, _manual_status)[1]
 
             def _item_off_for(label, _it):
                 # 디바이스 TOTAL은 PC·MO 탭마다 따로 판단해서 **모두 꺼졌을 때만** 회색으로 둔다
                 if label in (GFA_PC_OWN, GFA_MO_OWN, GFA_PC_EXT, GFA_MO_EXT):
-                    # GFA는 상태 API가 없다 — '라이브 소재 목록'의 캠페인 키워드로 켜진 품목을 본다
-                    # (수트·아우터·셔츠·베스트·윈터페스티벌 / 외부몰은 광고그룹이라 데일리).
+                    # GFA는 상태 API가 없다 — '라이브 소재 목록'이 있으면 **줄마다의 ON/OFF**(목록 +
+                    # 표에서 직접 바꾼 값, 표에 보이는 것과 같은 값)로 품목을 정한다: 그 품목에 켜진
+                    # 소재가 하나도 없으면 메타처럼 빨간 OFF. 예전엔 목록의 키워드(수트·아우터…)를
+                    # 품목으로 바꿔 봤는데, 키워드가 광고그룹 이름(방문자180일·쇼핑관심타겟)이면 어느
+                    # 품목도 OFF가 안 돼 끝난 윈터페스티벌·블랙프라이데이가 켜진 것처럼 남았다(2026-12-21).
                     # 목록이 없으면 모른다 → 회색으로 만들지 않는다. 예전의 '11/10 PC는 블프만 켜짐'
                     # 고정값이 남아 12월에 수트·아우터가 OFF로 보였다(2026-12-08).
                     _live = (_manual_status or {}).get(("__live__", label)) or {}
                     if not _live:
                         _off = False
                     else:
-                        _li = set()
-                        for _kw in _live:
-                            _ki = _gc_item_of_campaign(_kw)
-                            if _ki is None and _kw in ("셔츠",):
-                                _ki = GC_ITEM_INNER
-                            if label in (GFA_PC_EXT, GFA_MO_EXT):
-                                _ki = (GC_ITEM_BF if _gc_is_bf(_kw) else GC_ITEM_WF if _gc_is_wf(_kw)
-                                       else GC_ITEM_DAILY)
-                            _li.add(_ki)
-                        _off = _it not in _li and None not in _li
+                        if (label, _it) not in _gfa_item_memo:
+                            _gfa_item_memo[(label, _it)] = gc_item_on_by_rows(
+                                label, _it, rows, _left_all, _gfa_row_on, _gfa_left_on, _left_row)
+                        _off = not _gfa_item_memo[(label, _it)]
                 elif _it in (GC_ITEM_EVENT, GC_ITEM_AB, GC_ITEM_BF, GC_ITEM_WF):
                     _off = _it not in _on_items
                 elif label == "TOTAL" or not _ads_for or None in _on_items:
