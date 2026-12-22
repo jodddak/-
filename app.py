@@ -24482,7 +24482,12 @@ def _gc_status_table_body(card, recs, label, height, ti):
 
 
 # 표 부분만 다시 그리는 조각(fragment) — 없는 Streamlit 버전이면 그냥 함수로 쓴다
-_cp_page_fragment = (st.fragment(render_channel_performance_page) if hasattr(st, "fragment")
+def _cp_page_and_save(*a, **k):
+    render_channel_performance_page(*a, **k)
+    _view_save()           # 조각만 다시 그릴 땐 main() 끝까지 안 가므로 여기서도 적는다
+
+
+_cp_page_fragment = (st.fragment(_cp_page_and_save) if hasattr(st, "fragment")
                      else render_channel_performance_page)
 _gc_status_table = (st.fragment(_gc_status_table_body) if hasattr(st, "fragment")
                     else _gc_status_table_body)
@@ -25251,7 +25256,9 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             pass
     # 카카오모먼트 '디바이스' 줄에서 PC/MO를 골랐으면 카카오 줄만 그 기기 몫으로 줄인다(2026-11-23).
     # 버튼 값은 위젯이 그려지기 전에도 session_state에 남아 있어 여기서 먼저 읽는다.
-    _gc_kdev = (st.session_state.get(f"gc_device_{KAKAO_MOMENT_CHANNEL}")
+    # 화면을 되살린 직후엔 버튼 값이 아직 없고 기억해 둔 값(_gc_keep_)만 있다 — 그걸 봐야 숫자와 버튼이 맞는다.
+    _gc_kdev = ((st.session_state.get(f"gc_device_{KAKAO_MOMENT_CHANNEL}")
+                 or st.session_state.get(f"_gc_keep_gc_device_{KAKAO_MOMENT_CHANNEL}"))
                 if st.session_state.get("gc_media_tab_v2") == KAKAO_MOMENT_CHANNEL else None)
     _gc_kdev = _gc_kdev if _gc_kdev in ("PC", "MO") else None
     if _gc_kdev:
@@ -25688,7 +25695,9 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
     elif _GC_TAB_KEY not in st.session_state and _old_tab in disp_labels:
         st.session_state[_GC_TAB_KEY] = _old_tab
     if st.session_state.get(_GC_TAB_KEY) not in disp_labels:
-        st.session_state[_GC_TAB_KEY] = disp_labels[0]
+        # 같은 버튼을 다시 누르면 선택이 풀려(None) TOTAL로 튀었다 → 보던 매체를 그대로 둔다(2026-12-22)
+        _lt = st.session_state.get("_gc_last_tab")
+        st.session_state[_GC_TAB_KEY] = _lt if _lt in disp_labels else disp_labels[0]
     if hasattr(st, "segmented_control"):
         _sel_disp = st.segmented_control("매체", disp_labels, key=_GC_TAB_KEY,
                                          selection_mode="single", label_visibility="collapsed")
@@ -25697,6 +25706,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                              label_visibility="collapsed")
     if _sel_disp not in disp_labels:        # 같은 버튼을 다시 눌러 선택이 풀린 경우
         _sel_disp = disp_labels[0]
+    st.session_state["_gc_last_tab"] = _sel_disp
     # 디바이스 TOTAL(2026-12-03 요청) — PC·MO(·기기 미구분)를 한 표로 합쳐 보는 화면용 탭.
     # 실제 매체 탭이 아니라 화면 전용이다(엑셀은 그대로 PC·MO 시트 따로).
     _gc_dev_combo, _gc_dev_combo_name = {}, {}
@@ -29950,6 +29960,9 @@ def _auth_gate() -> bool:
                "u=new URL(location.href);"
                "if(m&&!u.searchParams.has('au')&&!sessionStorage.getItem('au_try')){"
                "sessionStorage.setItem('au_try','1');u.searchParams.set('au',m[1]);"
+               # 보던 화면(메뉴·매체·필터)도 같이 넘긴다. 토큰 발급(OAuth)에서 돌아온 주소는 건드리지 않는다.
+               "var v=sessionStorage.getItem('" + VIEW_STORE_KEY + "');"
+               "if(v&&!u.searchParams.has('code'))u.searchParams.set('v',v);"
                "location.replace(u.toString());}}catch(e){}")
         components.html(
             "<script>try{var d=parent.document,s=d.createElement('script');s.textContent="
@@ -30271,12 +30284,139 @@ def _perf_show():
         pass
 
 
+# ── 보던 화면 유지 (2026-12-22) ──
+# 메뉴·매체·필터 선택은 서버의 접속(세션)에만 있었다. 접속이 끊겼다 새로 붙으면(탭을 한참 놔둠·PC 절전·
+# 앱 재시작) 서버는 새 세션을 만들고 자동 로그인이 페이지를 새로 열어, 버튼 하나 눌렀는데 전부 처음
+# 화면(TOTAL)으로 돌아갔다. 그래서 고른 값을 **브라우저 탭(sessionStorage)** 에도 적어두고, 자동 로그인이
+# 새로 열 때 주소 ?v=…로 넘겨받아 되살린 뒤 주소에서 바로 지운다. 새 탭은 지금처럼 기본 화면이다.
+VIEW_STORE_KEY = "stco_view"
+VIEW_KEYS = ("nav_page", "gc_level", "gc_media_tab_v2", "gcp_preset", "cp_preset")
+VIEW_DATE_KEYS = ("gcp_s_v3", "gcp_e_v3", "cp_s_v3", "cp_e_v3")     # '직접 지정'일 때만 남긴다
+VIEW_MAX = 1800                       # 주소로 넘기는 값이라 길이를 제한한다
+
+
+def view_collect(ss) -> dict:
+    """세션에서 되살릴 선택값만 모은다. 기본값(TOTAL)은 빼서 짧게 둔다."""
+    out = {}
+    for k in VIEW_KEYS:
+        v = ss.get(k)
+        if isinstance(v, str) and v:
+            out[k] = v
+    for k in list(ss.keys()):
+        k = str(k)
+        v = ss.get(k) if (k.startswith("_gc_keep_") or k.endswith("_dateperiod_preset_sel")
+                          or k.endswith("_applied")) else None
+        if k.startswith("_gc_keep_") and isinstance(v, str) and v and v != "TOTAL":
+            out[k] = v
+        elif k.endswith("_dateperiod_preset_sel") and isinstance(v, str):
+            out[k] = v
+        elif k.endswith("_applied") and isinstance(v, tuple) and len(v) == 2 \
+                and all(isinstance(x, date) for x in v):
+            out[k] = [x.isoformat() for x in v]
+    for k in VIEW_DATE_KEYS:
+        v = ss.get(k)
+        if ss.get(k.split("_")[0] + "_preset") == "직접 지정" and isinstance(v, date):
+            out[k] = v.isoformat()
+    return out
+
+
+def view_encode(view: dict) -> str:
+    import zlib
+    raw = json.dumps(view, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(zlib.compress(raw, 9)).decode("ascii").rstrip("=")
+
+
+def view_decode(tok) -> dict:
+    """주소로 받은 값 → 되살릴 선택값. 주소는 누구나 고칠 수 있으니 아는 키·모양만 받는다."""
+    import zlib
+    try:
+        tok = str(tok or "")
+        if not tok or len(tok) > VIEW_MAX:
+            return {}
+        d = zlib.decompressobj()
+        raw = d.decompress(base64.urlsafe_b64decode(tok + "=" * (-len(tok) % 4)), 20000)
+        view = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(view, dict):
+        return {}
+    ok_preset = {"이번 달", "오늘", "어제", "최근 7일", "최근 30일", "지난 달", "직접 지정"}
+    out = {}
+    for k, v in view.items():
+        k = str(k)
+        try:
+            if k in VIEW_DATE_KEYS:
+                out[k] = date.fromisoformat(v)
+            elif k.endswith("_applied") and isinstance(v, list) and len(v) == 2:
+                out[k] = (date.fromisoformat(v[0]), date.fromisoformat(v[1]))
+            elif not isinstance(v, str) or len(v) > 200:
+                continue
+            elif k in ("gcp_preset", "cp_preset"):
+                if v in ok_preset:
+                    out[k] = v
+            elif k == "gc_level":
+                if v in ("소재", "타겟팅", "캠페인", "매체"):
+                    out[k] = v
+            elif k in VIEW_KEYS or k.startswith("_gc_keep_") or k.endswith("_dateperiod_preset_sel"):
+                out[k] = v
+        except Exception:
+            continue
+    # 날짜 두 칸이 다 있을 때만 '직접 지정'을 되살린다
+    for p in ("gcp", "cp"):
+        if out.get(f"{p}_preset") == "직접 지정" and not (f"{p}_s_v3" in out and f"{p}_e_v3" in out):
+            for k in (f"{p}_preset", f"{p}_s_v3", f"{p}_e_v3"):
+                out.pop(k, None)
+    return out
+
+
+def view_apply(ss, view: dict):
+    """세션에 없는 값만 채운다 — 방금 누른 값을 옛 값으로 덮지 않는다."""
+    for k, v in view.items():
+        if ss.get(k) is None:
+            ss[k] = v
+            if k in ("gcp_preset", "cp_preset") and v == "직접 지정":
+                # 기간 바가 프리셋 날짜로 다시 채우지 않게 '이미 채운 상태' 서명을 같이 넣는다
+                ss[k.split("_")[0] + "_sig_v3"] = (v,) + tuple(_cp_range_for(v))
+
+
+def _view_restore():
+    """메뉴·필터를 그리기 전에 부른다. 새 접속이면 주소로 넘어온 값, 이어지는 접속이면 직전 값으로
+    빠진 선택(다른 메뉴에 다녀오면 Streamlit이 안 그린 버튼 값을 지운다)을 채운다."""
+    try:
+        tok = st.query_params.get("v")
+        if tok:
+            del st.query_params["v"]
+            view_apply(st.session_state, view_decode(tok))
+    except Exception:
+        pass
+    view_apply(st.session_state, st.session_state.get("_view_last") or {})
+
+
+def _view_save():
+    """화면을 다 그린 뒤 부른다. 바뀐 게 있을 때만 브라우저 탭에 적는다."""
+    try:
+        view = view_collect(st.session_state)
+        st.session_state["_view_last"] = view_decode(view_encode(view))
+        tok = view_encode(view)
+        if len(tok) > VIEW_MAX:              # 너무 길면 지금 보는 화면 것만 남긴다
+            _g = str(view.get("gc_media_tab_v2") or "")
+            tok = view_encode({k: v for k, v in view.items() if not k.startswith("_gc_keep_") or (_g and _g in k)})
+        if len(tok) > VIEW_MAX or st.session_state.get("_view_sent") == tok:
+            return
+        st.session_state["_view_sent"] = tok
+        components.html("<script>try{parent.sessionStorage.setItem('" + VIEW_STORE_KEY + "','" + tok
+                        + "');}catch(e){}</script>", height=0)
+    except Exception:
+        pass
+
+
 def main():
     _PERF.clear(); _perf("시작")
     _lt_memo_reset()   # 실행마다 표를 새로 한 번씩만 읽는다
     _notes_reset()     # 이번 실행의 저장 경고 모음(rerun 뒤에 넘길 것)
     if not _auth_gate():   # 로그인 전이면 로그인 화면만 보여준다
         return
+    _view_restore()        # 접속이 새로 붙었거나 메뉴를 옮겨 다녀 빠진 선택(매체·필터·기간)을 되살린다
     _inject_ui_zoom()
     # st.title()은 raw HTML(이미지)을 못 받아서, 이모지(📊) 대신 커스텀 아이콘을 쓰려면
     # 직접 <h1>을 그려야 한다. inject_theme()의 전역 h1 스타일(글자크기/굵기/색)은
@@ -30437,6 +30577,7 @@ def main():
             _partial_slot.markdown(_pb, unsafe_allow_html=True)
     except Exception:
         pass
+    _view_save()
 
 
 if __name__ == "__main__":
