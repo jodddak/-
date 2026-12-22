@@ -21693,6 +21693,16 @@ def _gc_filter_left(left, seg, item, row_of):
     return out
 
 
+def gc_merge_off_label(lab, live_labels):
+    """디바이스 TOTAL(PC+MO) 세부 타겟팅 버튼 — 같은 그룹이 한 기기에선 켜지고 다른 기기에선 꺼져
+    'X'와 'X - OFF' 두 버튼으로 갈리면 'X' 하나로 합친다(하나라도 켜진 그룹 = 켜짐).
+    2026-12-22 GFA 자사몰 TOTAL에 '쇼핑 관심타겟 (신규)'·'쇼핑 관심타겟 (신규) - OFF'가 따로 나왔다
+    (PC는 베스트만 켜져 수트·아우터 그룹이 OFF, MO는 켜짐). live_labels = OFF 없는 라벨 모음."""
+    s = str(lab)
+    b = re.sub(r"\s*-\s*OFF$", "", s)
+    return b if (b != s and b in live_labels) else lab
+
+
 def gc_item_on_by_rows(tab, item, rows, left, row_on, left_on, row_of) -> bool:
     """품목 버튼이 켜져 있는가 — 이 탭에서 그 품목에 걸리는 줄(GA 줄 + GA에 못 붙은 매체 줄) 중
     하나라도 켜져 있으면 True. row_on(탭, 줄)·left_on(탭, 키, 실적)은 표의 ON/OFF와 같은 값
@@ -26721,6 +26731,21 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             def _detail_left_label(v, k):
                 _l = _raw_left_label(v, k)
                 return _gfa_fix(_off_alias.get(_l, _l), v.get("campaign"), (k[0] if k else None))
+
+            if _combo and label != "TOTAL":
+                # 디바이스 TOTAL — 기기마다 켜짐/꺼짐을 따로 붙여서 같은 그룹이 'X'·'X - OFF'로
+                # 갈렸다(GFA 자사몰 '쇼핑 관심타겟 (신규)', 2026-12-22). 하나라도 켜진 그룹은 'X' 하나로.
+                _dev_row_label, _dev_left_label = _row_label, _detail_left_label
+                _dev_live = {str(x) for x in
+                             [_dev_row_label(r) for _, r in _detail_pool_rows.iterrows()]
+                             + [_dev_left_label(v, k) for k, v in _left_all]
+                             if not str(x).endswith(" - OFF")}
+
+                def _row_label(r):
+                    return gc_merge_off_label(_dev_row_label(r), _dev_live)
+
+                def _detail_left_label(v, k):
+                    return gc_merge_off_label(_dev_left_label(v, k), _dev_live)
             if label == "구글":
                 # Explicitly exclude unresolved campaigns from this performance view.
                 # 2026-11-18: '캠페인 미확인' 줄도 남긴다 — 빼면 GA 구매·매출이 채널 성과보다 모자랐다
