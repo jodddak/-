@@ -26289,9 +26289,12 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
 
             # ── 타겟팅 / 품목 두 줄 버튼 (PPT 4번) ──
             # '타겟팅'을 고르면 아래 품목 숫자도 그 안에서 다시 센다 — 두 단계로 좁혀 들어간다.
-            _fc1, _fc2 = st.columns([0.09, 0.91])
+            # 버튼 칠하기 부품(안 보이는 0px)과 빈 칸을 줄 사이에 두면 그 줄만 간격이 벌어진다
+            # (품목 ↔ 그룹명, 2026-12-22) — 칠하기는 필터 줄이 다 끝난 뒤 한 번만 붙인다.
+            _need_paint = False
             seg = GC_SEG_ALL
             if _seg_n and _seg_r:      # 한쪽만 있으면 굳이 고르게 하지 않는다
+                _fc1, _fc2 = st.columns([0.09, 0.91])
                 _fc1.markdown('<div class="gc-flt-lbl">타겟팅</div>', unsafe_allow_html=True)
                 with _fc2:
                     seg = _gc_choice("타겟팅", [GC_SEG_ALL, GC_SEG_NEW, GC_SEG_RT],
@@ -26412,7 +26415,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                                       key=f"gc_item_{ti}", counts=_item_cnt, off=_item_off,
                                       share=_fshare and f"item::{_fshare}")
                 if _item_off:
-                    _gc_paint_off()
+                    _need_paint = True
                 if item == GC_ITEM_BF and not _item_cnt.get(GC_ITEM_BF):
                     if _gfa_own:
                         st.info("GFA 블랙프라이데이 캠페인 실적이 아직 안 들어왔습니다. GFA 소재 실적은 보고서 "
@@ -26814,7 +26817,7 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                 # 지금 운영 안 하는 묶음( - OFF)은 맨 끝 + 회색으로 — 버튼은 Streamlit 부품이라
                 # 글자로 골라 칠하는 작은 스크립트를 한 번 붙인다(화면이 바뀌어도 다시 칠한다).
                 if any(" - OFF" in o_ for o_ in _target_options) or _camp_off:
-                    _gc_paint_off()
+                    _need_paint = True
                 if label == "구글":
                     st.caption("구글은 광고 관리자 캠페인명으로 구분합니다. 선택 기간에 집행된 과거 캠페인도 포함됩니다. "
                                "캠페인을 못 붙인 줄은 '캠페인 미확인'으로 따로 모읍니다.")
@@ -26838,6 +26841,8 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             # GFA 신규 소재 등록(실적 0)은 필터들(타겟팅·품목·세부 타겟팅) 아래에 둔다(2026-12-03 요청).
             _render_gfa_inventory_form(label, start, end, key=f"gc_inventory_{ti}",
                                        channels=_combo)
+            if _need_paint:
+                _gc_paint_off()
             # 지금 보고 있는 조건 — 배지·제목·엑셀 시트에 그대로 쓴다
             _view_bits = [b for b in (seg if seg != GC_SEG_ALL else "",
                                       item if item != GC_ITEM_ALL else "",
