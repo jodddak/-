@@ -26804,10 +26804,10 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
                     st.session_state.pop(_detail_key, None)
                 if len(_target_options) > 1:
                     _tc1, _tc2 = st.columns([0.09, 0.91])
-                    _tc1.markdown('<div class="gc-flt-lbl">' + ("캠페인" if label == "구글" else "세부 타겟팅")
+                    _tc1.markdown('<div class="gc-flt-lbl">' + ("캠페인명" if label == "구글" else "그룹명")
                                   + '</div>', unsafe_allow_html=True)
                     with _tc2:
-                        detail_target = _gc_choice("세부 타겟팅", _target_options,
+                        detail_target = _gc_choice("그룹명", _target_options,
                                                    key=_detail_key, counts=_detail_counts,
                                                    off=_camp_off,
                                                    share=_fshare and f"detail::{_fshare}")
