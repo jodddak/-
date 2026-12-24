@@ -20341,7 +20341,8 @@ def _split_img_media_tag(stem) -> tuple:
 
 def _img_media_families(tab) -> list:
     """소재별 성과 탭 이름 → 먼저 찾아볼 매체 이미지 코드(앞이 우선).
-    애드부스트는 GFA 상품이라 애드부스트용이 없으면 GFA용을 쓴다."""
+    배너는 메타용(문구 왼쪽 아래)과 GFA용 두 벌로 만든다 — 메타만 메타용을 쓰고, 나머지 매체는
+    자기 매체용이 따로 없으면 GFA용을 쓴다(2026-12-23 요청)."""
     t = str(tab or "")
     if t == ADBOOST_TAB or "애드부스트" in t:
         return ["adboost", "gfa"]
@@ -20350,13 +20351,13 @@ def _img_media_families(tab) -> list:
     if t.startswith("메타"):
         return ["meta"]
     if "카카오" in t:
-        return ["kakao"]
+        return ["kakao", "gfa"]
     if "크리테오" in t:
-        return ["criteo"]
+        return ["criteo", "gfa"]
     if "구글" in t:
-        return ["google"]
+        return ["google", "gfa"]
     if "맨즈탭" in t:
-        return ["mans"]
+        return ["mans", "gfa"]
     return []
 
 
@@ -21706,6 +21707,19 @@ def gc_merge_off_label(lab, live_labels):
     s = str(lab)
     b = re.sub(r"\s*-\s*OFF$", "", s)
     return b if (b != s and b in live_labels) else lab
+
+
+def gc_group_on_map(triples) -> dict:
+    """GFA 그룹 버튼의 켜짐 — [(탭, 그룹 라벨, 줄의 ON 여부)] → {(탭, 라벨): 켜진 줄이 하나라도 있나}.
+    라벨 끝의 ' - OFF'는 떼고 같은 그룹으로 본다. 상태를 모르는 줄(None)만 있는 그룹은 넣지 않는다
+    (모르는 걸 꺼졌다고 하지 않게)."""
+    out = {}
+    for tab, lab, on in triples:
+        if on is None or tab not in (GFA_PC_OWN, GFA_MO_OWN, GFA_PC_EXT, GFA_MO_EXT):
+            continue
+        k = (tab, re.sub(r"\s*-\s*OFF$", "", str(lab)))
+        out[k] = out.get(k, False) or bool(on)
+    return out
 
 
 def gc_item_on_by_rows(tab, item, rows, left, row_on, left_on, row_of) -> bool:
@@ -23162,6 +23176,39 @@ GC_LIVE_MEDIA = {"네이버 GFA MO (자사몰)": [GFA_MO_OWN], "네이버 GFA PC
                  "크리테오": ["크리테오"]}
 
 
+def _gc_gfa_camp_core(campaign) -> str:
+    """GFA 캠페인 이름의 알맹이 — GA 표기(베스트_전환_MO)와 매체 이름(STCO_자사몰_베스트_MO)을 같게 본다.
+    기기(PC/MO)는 탭이 이미 갈라 놓아서 뺀다. 남는 말이 없으면 빈 값(같다고 보지 않는다)."""
+    drop = {"stco", "자사몰", "전환", "pc", "mo"}
+    return "_".join(t for t in re.split(r"[_\s]+", str(campaign or "").strip().lower()) if t and t not in drop)
+
+
+def _gc_manual_hit(manual, key, campaign, target):
+    """직접 바꾼 ON/OFF 찾기 — (상태, 바꾼 때) 또는 None. key = (매체탭, 소재키).
+    GFA 자사몰은 보고서가 올라오기 전 줄의 캠페인이 GA 표기라, 매체 이름으로 저장한 값과 안 이어져
+    끈 베스트 소재가 '오늘' 화면에 다시 ON으로 나왔다(2026-12-23). 알맹이가 같은 캠페인의 같은 그룹
+    값도 보고, 여럿이면 **가장 최근에 바꾼 값**을 쓴다."""
+    hit = manual.get(key + (_gc_manual_target_key(campaign, target),))
+    if key[0] not in (GFA_PC_OWN, GFA_MO_OWN):
+        return hit
+    core, tn = _gc_gfa_camp_core(campaign), _gc_tgt_norm(target)
+    if not core or not tn:
+        return hit
+    import json
+    for k, v in manual.items():
+        if len(k) != 3 or k[0] != key[0] or k[1] != key[1]:
+            continue
+        if not str(k[2]).startswith("campaign_target:"):
+            continue
+        try:
+            c, t = json.loads(str(k[2])[len("campaign_target:"):])
+        except Exception:
+            continue
+        if _gc_gfa_camp_core(c) == core and _gc_tgt_norm(t) == tn and (hit is None or str(v[1]) > str(hit[1])):
+            hit = v
+    return hit
+
+
 def _gc_live_status(tab, r, m, manual):
     """라이브 소재 목록으로 판정한다 — (표시, 켜짐, 설명) 또는 목록이 없으면 None.
     목록의 캠페인 키워드(수트·아우터… 또는 광고그룹 이름 방문자180일 등)가 이 줄의 캠페인 이름
@@ -23319,7 +23366,7 @@ def cr_onoff(tab: str, r, media, status_map: dict, last_map: dict, ch_max: dict,
         _today = kst_today().isoformat()
         for k in keys:
             campaign = _gc_status_campaign(r, m)
-            hit = manual.get(k + (_gc_manual_target_key(campaign, tgt0),)) if campaign else None
+            hit = _gc_manual_hit(manual, k, campaign, tgt0) if campaign else None
             if not campaign and not (m.get("campaigns") or []):
                 hit = manual.get(k + (tgt0,)) or manual.get(k + ("",))
             # API로 상태를 받는 매체(메타·구글 등)는 직접 바꾼 값을 **그날만** 쓴다.
@@ -25140,9 +25187,9 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             st.caption(
                 "**매체마다 배너가 다를 때** — 파일명 끝에 매체를 붙이세요: "
                 "`261218_울발마칸체크코트(GFA).jpg`, `261218_울발마칸체크코트(메타).jpg`. "
-                "소재명은 그대로이고, GFA 탭엔 GFA 배너·메타 탭엔 메타 배너가 붙습니다. "
-                "쓸 수 있는 꼬리표: GFA · 메타 · 카카오 · 크리테오 · 구글 · 애드부스트 · 맨즈탭 "
-                "(애드부스트용이 없으면 GFA용을 씁니다)."
+                "소재명은 그대로이고, 메타 탭엔 메타 배너가, **나머지 매체엔 GFA 배너**가 붙습니다. "
+                "특정 매체만 배너가 또 다르면 그 매체 꼬리표를 붙이세요: 카카오 · 크리테오 · 구글 · "
+                "애드부스트 · 맨즈탭 (있으면 GFA 배너보다 먼저 씁니다)."
             )
             st.markdown("---")
             st.caption(
@@ -26612,20 +26659,18 @@ def render_ga_creative_page(cre: pd.DataFrame, ad_spend: pd.DataFrame = None,
             # 목록이 없을 때만 쓴다(2026-12-08).
             _gfa_live_lab = {}
             if label in (GFA_PC_OWN, GFA_MO_OWN, GFA_PC_EXT, GFA_MO_EXT) or _combo:
-                def _gl_add(_tab, _lab, _st):
-                    if _st is None or _tab not in (GFA_PC_OWN, GFA_MO_OWN, GFA_PC_EXT, GFA_MO_EXT):
-                        return
-                    _kk = (_tab, re.sub(r"\s*-\s*OFF$", "", str(_lab)))
-                    _gfa_live_lab[_kk] = _gfa_live_lab.get(_kk, False) or bool(_st[1])
+                # 목록만 보면 표에서 직접 끈 소재(베스트 PC·MO, 2026-12-23)가 그룹 버튼엔 켜진 채 남는다
+                # → 품목 버튼처럼 **표에 보이는 줄마다의 ON/OFF**(목록 + 직접 바꾼 값)로 정한다.
+                _gl_trip = []
                 for _, _r0 in _detail_pool_rows.iterrows():
                     _t0 = str(_r0.get("channel") or label)
                     if (_manual_status or {}).get(("__live__", _t0)):
-                        _m0 = _r0.get("_media") if isinstance(_r0.get("_media"), dict) else {}
-                        _gl_add(_t0, _raw_row_label(_r0), _gc_live_status(_t0, _r0, _m0, _manual_status))
+                        _gl_trip.append((_t0, _raw_row_label(_r0), _gfa_row_on(_t0, _r0)))
                 for _k0, _v0 in _left_all:
                     _t0 = _k0[0] if _k0 else label
                     if (_manual_status or {}).get(("__live__", _t0)):
-                        _gl_add(_t0, _raw_left_label(_v0, _k0), _gc_live_status(_t0, {}, _v0, _manual_status))
+                        _gl_trip.append((_t0, _raw_left_label(_v0, _k0), _gfa_left_on(_t0, _k0, _v0)))
+                _gfa_live_lab = gc_group_on_map(_gl_trip)
 
             def _ads_state(lab):
                 if _combo:

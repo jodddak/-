@@ -47,8 +47,8 @@ class Families(unittest.TestCase):
         self.assertEqual(app._img_media_families(app.META_OWN_TAB), ["meta"])
         self.assertEqual(app._img_media_families(app.META_ZERO_TAB), ["meta"])
         self.assertEqual(app._img_media_families(app.ADBOOST_TAB), ["adboost", "gfa"])
-        self.assertEqual(app._img_media_families("카카오모먼트 PC"), ["kakao"])
-        self.assertEqual(app._img_media_families("크리테오"), ["criteo"])
+        self.assertEqual(app._img_media_families("카카오모먼트 PC"), ["kakao", "gfa"])
+        self.assertEqual(app._img_media_families("크리테오"), ["criteo", "gfa"])
         self.assertEqual(app._img_media_families("TOTAL"), [])
         self.assertEqual(app._img_media_families(None), [])
 
@@ -77,8 +77,11 @@ class PickImage(unittest.TestCase):
         self.assertEqual(app._gc_pick_image(self._row(), {}, idx, tab=app.GFA_PC_OWN), "U_GFA")
         self.assertEqual(app._gc_pick_image(self._row(), {}, idx, tab=app.GFA_MO_OWN), "U_GFA")
         self.assertEqual(app._gc_pick_image(self._row(), {}, idx, tab=app.META_OWN_TAB), "U_META")
-        # 매체용이 없는 탭은 공통 이미지
-        self.assertEqual(app._gc_pick_image(self._row(), {}, idx, tab="크리테오"), "U_GENERIC")
+        # 메타가 아닌 매체는 자기 매체용이 없으면 GFA 배너(2026-12-23 요청)
+        for tab in ("크리테오", "카카오모먼트", "카카오톡 플친", "구글", "네이버 맨즈탭 (자사몰)"):
+            self.assertEqual(app._gc_pick_image(self._row(), {}, idx, tab=tab), "U_GFA", tab)
+        idx[app._img_store_name(NAME, "kakao")] = "U_KAKAO"
+        self.assertEqual(app._gc_pick_image(self._row(), {}, idx, tab="카카오모먼트"), "U_KAKAO")
         # 탭을 안 주면(예전 호출) 공통 이미지 — 동작이 바뀌지 않는다
         self.assertEqual(app._gc_pick_image(self._row(), {}, idx), "U_GENERIC")
 
@@ -91,10 +94,14 @@ class PickImage(unittest.TestCase):
         self.assertEqual(app._gc_pick_image(self._row(), img_map, {}, tab=app.META_OWN_TAB), "U_REPORT")
 
     def test_media_only_no_generic(self):
-        # 매체용만 있고 공통이 없으면, 매체용이 없는 탭엔 남의 매체 배너를 붙이지 않는다
+        # 공통이 없어도 메타 탭엔 메타, 나머지 매체엔 GFA. 메타 배너가 다른 매체로 새지 않는다
         idx = self._idx(generic=False, gfa=True, meta=True)
         self.assertEqual(app._gc_pick_image(self._row(), {}, idx, tab=app.META_OWN_TAB), "U_META")
-        self.assertIsNone(app._gc_pick_image(self._row(), {}, idx, tab="크리테오"))
+        self.assertEqual(app._gc_pick_image(self._row(), {}, idx, tab="크리테오"), "U_GFA")
+        only_meta = self._idx(generic=False, gfa=False, meta=True)
+        self.assertIsNone(app._gc_pick_image(self._row(), {}, only_meta, tab="크리테오"))
+        only_gfa = self._idx(generic=False, gfa=True, meta=False)
+        self.assertIsNone(app._gc_pick_image(self._row(), {}, only_gfa, tab=app.META_OWN_TAB))
         self.assertIsNone(app._gc_pick_image(self._row(), {}, idx, tab="TOTAL"))
 
     def test_adboost_falls_back_to_gfa(self):
@@ -109,6 +116,21 @@ class PickImage(unittest.TestCase):
                        "cre_label": "", "cre_date": "2026-12-18"})
         self.assertEqual(app._gc_pick_image(r, {}, self._idx(), tab=app.GFA_MO_OWN), "U_GFA")
         self.assertEqual(app._gc_pick_image(r, {}, self._idx(), tab=app.META_OWN_TAB), "U_META")
+
+
+class ColorSuffixNames(unittest.TestCase):
+    """2026-12-23 소재 — 이름 끝에 색상이 붙고(_베이지) 카카오는 모양(_정방형)이 더 붙는다."""
+
+    def test_color_names_split_by_media(self):
+        n = "261223_이태리수트_베이지"
+        self.assertEqual(app._split_img_media_tag(n + "(메타)"), (n, "meta"))
+        self.assertEqual(app._split_img_media_tag(n + "(GFA)"), (n, "gfa"))
+        idx = {app._img_store_name(n, "gfa"): "G", app._img_store_name(n, "meta"): "M"}
+        row = lambda c: pd.Series({"creative": c, "cre_name": c, "cre_label": c, "cre_date": ""})  # noqa: E731
+        self.assertEqual(app._gc_pick_image(row(n), {}, idx, tab=app.META_OWN_TAB), "M")
+        self.assertEqual(app._gc_pick_image(row(n), {}, idx, tab="크리테오"), "G")
+        self.assertEqual(app._gc_pick_image(row(n + "_직각형"), {}, idx, tab="카카오모먼트"), "G")
+        self.assertIsNone(app._gc_pick_image(row("261223_이태리수트_와인"), {}, idx, tab="크리테오"))
 
 
 class _File:
