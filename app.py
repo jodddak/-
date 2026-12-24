@@ -13918,6 +13918,10 @@ def _creative_last_dates(existing: pd.DataFrame) -> dict:
             or "channel" not in existing.columns:
         return out
     e = existing[["channel", "report_date"]].copy()
+    if "source" in existing.columns:
+        # 손으로 등록한 '실적 0' 소재는 보고서가 아니다 — 등록일을 세면 어제 보고서를 안 올려도
+        # '업로드 리포트 최신'으로 보인다(외부몰 GFA, 2026-12-24).
+        e = e[existing["source"].astype(str) != "creative_inventory"]
     e["report_date"] = pd.to_datetime(e["report_date"], errors="coerce")
     e = e.dropna(subset=["report_date"])
     for ch, v in e.groupby("channel")["report_date"].max().items():

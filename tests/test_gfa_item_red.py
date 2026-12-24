@@ -149,5 +149,18 @@ class ManualAcrossCampaignNames(unittest.TestCase):
         self.assertEqual(app.cr_onoff(app.GFA_MO_OWN, row, {}, {}, {}, {}, man)[1], False)
 
 
+class LastDatesSkipInventory(unittest.TestCase):
+    """손으로 등록한 실적 0 소재의 날짜를 '업로드 리포트 최신 날짜'로 세지 않는다(2026-12-24)."""
+
+    def test_inventory_rows_ignored(self):
+        df = pd.DataFrame([
+            dict(channel=app.GFA_PC_EXT, report_date="2026-12-23", source="report"),
+            dict(channel=app.GFA_PC_EXT, report_date="2026-12-24", source="creative_inventory"),
+            dict(channel="메타", report_date="2026-12-23", source=None)])
+        got = app._creative_last_dates(df)
+        self.assertEqual({str(v) for v in got.values()}, {"2026-12-23"})
+        self.assertEqual(len(app._creative_last_dates(df.drop(columns="source"))), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
